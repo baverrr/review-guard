@@ -37,11 +37,11 @@ and your personal details from going out.
   that pin them down, and ask you whether their design needs another look. With the question, Claude
   says whether it recommends a redesign (yes, no or not yet), why, based on the bugs it has seen, and when
   yes, the smallest redesign that would help. You decide.
-- **Checks its own file list against git (trial).** For a shell command whose writes it can't be sure of
-  (a `cd`, a script or a formatter that runs, a commit), it also asks git what changed before and after,
-  and keeps a note in `~/.claude/review-guard/shadow.jsonl` of where git and its own list differ, and how
-  long each look took. For now the review still uses its own list; once the notes show git is right, git's
-  list will be used.
+- **Asks git what a shell command wrote.** For a shell command whose writes it can't be sure of from its
+  text (a `cd`, a script or a formatter that runs, a commit), it asks git what changed before and after,
+  and reviews git's list inside the session folder's repository and the one a leading `cd` goes into:
+  files a script wrote are reviewed too, and a name the text only seemed to write is not. Where git's look differs, fails or is skipped, it keeps a note in
+  `~/.claude/review-guard/looks.jsonl`.
 - **Brings its own reviewers.** It ships five review agents, so it works without the pr-review-toolkit plugin.
 - **Stops leaks to GitHub.** A commit, push or GitHub write that would send a key, a token, an IP or MAC
   address, or one of your personal terms is stopped, and Claude is told what and where, never the value.
@@ -149,7 +149,9 @@ mod's folder (Node 22.13 or newer). Then start a new session.
 <summary><b>For developers</b></summary>
 
 - The hooks are in `hooks/register.ts`, with the commit and push check in `hooks/outgoing.ts`; the scanning
-  and command reading are pure functions in `hooks/scan.ts`.
+  and command reading are pure functions in `hooks/scan.ts`. What a shell command wrote is worked out in
+  `hooks/shellwrites.ts`, with git's look in `hooks/worktree.ts`
+  ([docs/review-cycle.md](docs/review-cycle.md#checking-shell-writes-against-git)).
 - The MCP server (`mcp/server.mjs`) is set up in `.claude-plugin/plugin.json`, not a root `.mcp.json`
   (Claude would load that as a broken project server inside this folder). It runs a plain-JavaScript copy
   in `mcp/lib/`: after changing `hooks/scan.ts`, `scanners.ts`, `outgoing.ts` or `status.ts`, run

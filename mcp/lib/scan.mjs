@@ -1,4 +1,4 @@
-// Generated from hooks/scan.ts by scripts/build-mcp.mjs. Do not edit. source-sha256: 950dd2a80f424acdea72aa29a126d9145f02c39961807b6cf5b55bfa723d8dac built-sha256: 42dcc3cc82d4b7967c07d5363e687a280e0170fc0fc911557eff5661531c260e
+// Generated from hooks/scan.ts by scripts/build-mcp.mjs. Do not edit. source-sha256: 6802b2ad6a6725ccc4ea1de05e2e240e898322936fd5dbe499727f8a4f4049b8 built-sha256: 3f0e9cf920619a6ba9e4f80e306cdd2dba5f241a81cd65f85bba8dfca2d81cd1
 // review-guard's scanner: pure functions over text, no engine calls, so they are easy to test.
 //
 // What it looks for in what is about to reach GitHub: keys and tokens, private keys, secret
@@ -1646,13 +1646,17 @@ const absoluteHere = (p        , paths       ) => (paths.windows ? /^[A-Za-z]:\/
  * The folder a shell command starts in: only `cd <full folder>` as its very first part, and nothing else in
  * it that moves the shell (`source` and `.` run a file in this shell; in Bash `c\d` is cd, and `chdir`
  * counts in PowerShell only). A cd that fails is not seen here, nor a folder change this does not know
- * (`os.chdir`, `git -C`): `runOnlyScripts` uses this only to find the file of a script the command names
- * as nothing but what runs, which the caller then compares before and after; `startDir` (register.ts),
- * which places the command's relative names in that folder (and leaves scratch ones out), checks that the
- * folder is already there and refuses any change of folder `CHANGES_FOLDER` knows. Undefined otherwise: for a command `readableOutside` won't read (a
- * here-document split that is a guess, a backslash the shell would read otherwise, `$'...'`), one that
- * sets a temp-folder variable (a cautious refusal), detaches a part, sources or evals, spells cd another
- * way (`"c"d`), or has a substitution in the folder's name.
+ * (`os.chdir`, `git -C`). It is used only where a wrong answer can't mean less review: `runOnlyScripts`
+ * finds the file of a script the command names as nothing but what runs, which the caller then compares
+ * before and after; `startDir` (shellwrites.ts) places the command's relative names in that folder only
+ * when it is Claude's scratch folder, after checking that it is already there and that no change of folder
+ * `CHANGES_FOLDER` knows follows; and git's look (shellwrites.ts) looks at its repository, and leaves out
+ * a relative name that, placed there, is exactly a code file git saw written (reviewed under git's name
+ * instead; only a cd that failed while a file of that name changed there could make that the wrong one).
+ * Undefined otherwise: for a
+ * command `readableOutside` won't read (a here-document split that is a guess, a backslash the shell would
+ * read otherwise, `$'...'`), one that sets a temp-folder variable (a cautious refusal), detaches a part,
+ * sources or evals, spells cd another way (`"c"d`), or has a substitution in the folder's name.
  */
 export function startFolder(command        , paths       , powershell = false)                     {
   // A command that sets a temp-folder variable itself: its value here is not the environment's.

@@ -2,8 +2,8 @@
 // after the command, compared. It gives the real paths, whatever folder the command ran in and however it
 // spelled them, where the text guess (`shellWrites` in scan.ts) has to work out both.
 //
-// For now (0.5.x) this only runs alongside the guess, as a shadow: register.ts records how the two compare
-// in ~/.claude/review-guard/shadow.jsonl, and the review still uses the guess. Pure functions here, apart
+// Since 0.5.2 its list replaces the guess inside the repositories it looks at (shellwrites.ts, which also
+// records where the two differ in ~/.claude/review-guard/looks.jsonl). Pure functions here, apart
 // from `repoOf`, `snapshot`, `committedFiles` and `ignoredOf`, which run git through `Host`.
 import { git, type Host } from './outgoing.ts'
 
@@ -179,7 +179,8 @@ export async function repoOf(host: Host, folder: string): Promise<string | undef
  * where `withText` did.
  */
 export async function snapshot(host: Host, look: (path: string, text: boolean) => Promise<FileStat>, repo: string, textOf?: Snapshot): Promise<Snapshot> {
-  const r = await git(host, repo, ['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=all'], GIT_TIMEOUT_MS)
+  // Submodules are not looked into: their own config could name a filter the check in `git()` doesn't turn off.
+  const r = await git(host, repo, ['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=all', '--ignore-submodules=all'], GIT_TIMEOUT_MS)
   if (r.exitCode !== 0) throw new Error(`git status failed (exit ${r.exitCode}): ${r.stderr.trim().slice(0, 200) || 'no message'}`)
   if (r.isStdoutTruncated) throw new Error('git status listed too much to read')
   const state = parseStatus(r.stdout)
@@ -227,10 +228,32 @@ export async function committedFiles(host: Host, repo: string, from: string, to:
 export async function ignoredOf(host: Host, repo: string, paths: string[]): Promise<Set<string>> {
   if (paths.length === 0) return new Set()
   const r = await git(host, repo, ['check-ignore', '--stdin', '-z'], GIT_TIMEOUT_MS, `${paths.join('\0')}\0`)
-  // Exit 1: none of them is ignored.
-  if (r.exitCode !== 0 && r.exitCode !== 1) throw new Error(`git check-ignore failed (exit ${r.exitCode}): ${r.stderr.trim().slice(0, 200) || 'no message'}`)
+  // Exit 1 with nothing said: none of them is ignored. With something said (or on Windows, a git killed
+  // from outside, which reads as an exit code), it is no answer.
+  const none = r.exitCode === 1 && r.stdout === '' && r.stderr.trim() === ''
+  if (r.exitCode !== 0 && !none) throw new Error(`git check-ignore failed (exit ${r.exitCode}): ${r.stderr.trim().slice(0, 200) || 'no message'}`)
   if (r.isStdoutTruncated) throw new Error('git check-ignore listed too much to read')
   return new Set(r.stdout.split('\0').filter(p => p !== ''))
+}
+
+/**
+ * Of `paths` (relative to the root), the ones git tracks and shows every change of: tag `H` in
+ * `git ls-files -v` (not assume-unchanged, a lower-case tag; not skip-worktree, `S`). A file that is there,
+ * not ignored and not listed by `git status` is clean only when it is one of these: an untracked file the
+ * status left out (an untracked cache on a file system that doesn't move a folder's time), another spelling
+ * of a file (case on Windows, a stream, a trailing dot) or a hidden one gets no `H`. Each path is taken
+ * literally, never as a pattern, and on Windows in any case (`icase`). Spelled as git spells them. Throws
+ * when git fails.
+ */
+export async function trackedOf(host: Host, repo: string, paths: string[], windows: boolean): Promise<Set<string>> {
+  if (paths.length === 0) return new Set()
+  const magic = windows ? ':(literal,icase)' : ':(literal)'
+  const r = await git(host, repo, ['ls-files', '-v', '-z', '--', ...paths.map(p => `${magic}${p}`)], GIT_TIMEOUT_MS)
+  if (r.exitCode !== 0) throw new Error(`git ls-files failed (exit ${r.exitCode}): ${r.stderr.trim().slice(0, 200) || 'no message'}`)
+  if (r.isStdoutTruncated) throw new Error('git ls-files listed too much to read')
+  const out = new Set<string>()
+  for (const rec of r.stdout.split('\0')) if (rec.startsWith('H ') && rec.length > 2) out.add(rec.slice(2))
+  return out
 }
 
 /**
@@ -268,9 +291,13 @@ export function compareWithGuess(repo: string, seen: string[], guessed: string[]
   const counted = seen.filter(mine).map(p => underRoot(repo, p))
   const guessHere = guessed.filter(p => mine(relativeTo(repo, p, windows) ?? ''))
   const seenKeys = new Set(counted.map(p => normalPath(p, windows)))
-  const guessKeys = new Set(guessHere.map(p => normalPath(p, windows)))
+  // Only git saw a file unless the guess spelled it exactly (bar slashes and the drive letter's case): a
+  // Windows folder can be case-sensitive, where `A.py` and `a.py` are two files. At worst one file is
+  // then listed under two spellings, which is more review, never less.
+  const exact = (p: string) => normalPath(p, windows, false).replace(/^[a-z](?=:)/, d => d.toUpperCase())
+  const guessExact = new Set(guessHere.map(exact))
   return {
-    gitOnly: counted.filter(p => !guessKeys.has(normalPath(p, windows))),
+    gitOnly: counted.filter(p => !guessExact.has(exact(p))),
     guessOnly: guessHere.filter(p => !seenKeys.has(normalPath(p, windows))),
   }
 }

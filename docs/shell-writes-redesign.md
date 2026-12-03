@@ -1,9 +1,26 @@
 # Plan: find a shell command's writes by looking, not guessing
 
-Status: approved. Step 3, the shadow release, is built (0.5.0; 0.5.1 looks at both repositories side by
-side and records each step's time); the switch (step 4, now 0.5.2) waits on its record.
+Status: built. Step 3, the shadow release, ran as 0.5.0 and 0.5.1 (both repositories side by side, each
+step timed). Its record (about 900 looks over 38 hours, 2026-11-30 to 2026-12-02) showed git agreeing
+apart from the guess's known misses (a script that wrote a file the text never names, names after a `cd`
+the guess could not place) and names the guess over-claimed (a script that stopped before it wrote). The
+switch (step 4) and the trim (step 6) are 0.5.2, with the shell-write code moved out of `register.ts` into
+`hooks/shellwrites.ts`.
 What was built differs from the plan below in places, and `docs/review-cycle.md` ("Checking shell writes
 against git") describes it as it is:
+- A relative name the guess found is not dropped just because it is relative: only when, placed in the
+  leading `cd`'s folder or the session's, it is exactly a file git saw written. Otherwise it stays as
+  written, beside git's full names.
+- During a review, a file only git saw (one the command never named) goes to `othersChanged` only when
+  other writers were at work while the command ran. With none, it is the review's own fix: sending every
+  file a reviewer's formatter touches back for review could keep reviews going.
+- Since 0.5.2 the record (`looks.jsonl`) keeps only looks that disagree, fail or are skipped.
+- The outside-scratch placement is gone, but the .NET and `cwd=` checks in `startDir` stay: they still
+  decide whether a command surely starts in the scratch folder.
+- So where git doesn't place a relative name after a `cd` outside scratch (no repository there, a failed
+  or skipped look, an ignored file), it is reviewed under the name as written. Reviewers flagged that as a
+  step back from 0.5.1, which placed it; the user chose on 2026-12-02 to keep it unplaced rather than keep
+  that guessing code as a fallback.
 - It watches the session folder's repository and the one a leading `cd` goes into, but not repositories
   named by `git -C` or by full paths.
 - It gives up past 2,000 changed paths, not 50,000.
@@ -11,8 +28,8 @@ against git") describes it as it is:
   (the filter check, then the status). The after look checks the filters again: the command may have
   set one up without running it (a pull that changes an included config file), and the check is what
   keeps git from running it.
-- It records every compared command, agreeing or not, in `~/.claude/review-guard/shadow.jsonl`, not
-  only the ones that disagree, in the log.
+- The shadow release recorded every compared command, agreeing or not, in
+  `~/.claude/review-guard/shadow.jsonl`, not only the ones that disagree, in the log.
 - It also looks when a formatter, a task runner or a PowerShell .NET call runs.
 - A git command that brings in other work without moving `HEAD` (`stash pop`, `apply`) skips the
   comparison too.

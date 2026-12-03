@@ -2641,60 +2641,44 @@ test('writes after a cd into the scratch folder by its variable are scratch, if 
   }
 })
 
-test('names written after a cd into another folder are reviewed as that folder\'s files, not the session\'s', async ($, on) => {
+test('names written after a cd into a folder outside scratch stay as written: git\'s look gives a repository\'s full names', async ($, on) => {
   const R = 'C:/Users/pat/Tools/repo'
   disk(on, {}, {}, [], [R, 'C:/Users/pat/Tools/locked'], {}, ['C:/Users/pat/Tools/locked'])
   const { stop } = cycle($, on)
-  // The session is in C:/proj; the command works in another repo, as this session's own commands did.
-  for (const [command, file] of [
-    [`cd "${R}" && sed -i 's/a/b/' hooks/churn.ts`, `${R}/hooks/churn.ts`],
-    [`cd ${R} && python - <<'PY'\nopen('tests/t.test.ts','w').write('x')\nPY`, `${R}/tests/t.test.ts`],
-    [`cd "${R}" && sed -i 's/a/b/' ./app.py`, `${R}/app.py`],
-    // The folder is there and can be read, so the cd can't fail: a write after `;` lands there too.
-    [`cd "${R}"; sed -i 's/a/b/' lib.py`, `${R}/lib.py`],
-  ]) {
-    await $.tool.call({ tool: 'Bash', command })
-    const prompt = (await stop()) ?? ''
-    expect([command, prompt.includes(file)]).toEqual([command, true])
-    await stop(true)
-  }
-  // A folder that is not there (the cd failed, the write landed in the session's folder) or can't be read
-  // (the cd may fail), a name with a `..` step or a drive, a cd piped on, or a change of folder after it
-  // (a program run with `cwd=` too): the name stays as written.
+  // The session is in C:/proj; the command works in another folder. No git here, so only the text is read:
+  // since 0.5.2 a name is no longer placed in the folder a cd goes into (outside scratch), however sure the cd.
   for (const [command, name] of [
+    [`cd "${R}" && sed -i 's/a/b/' hooks/churn.ts`, 'hooks/churn.ts'],
+    [`cd ${R} && python - <<'PY'\nopen('tests/t.test.ts','w').write('x')\nPY`, 'tests/t.test.ts'],
+    [`cd "${R}"; sed -i 's/a/b/' lib.py`, 'lib.py'],
     ['cd "C:/Users/pat/Tools/gone" && sed -i s/a/b/ app.py', 'app.py'],
     ['cd "C:/Users/pat/Tools/locked"; sed -i s/a/b/ app.py', 'app.py'],
     [`cd "${R}" && sed -i s/a/b/ app.py && python -c "run(['make'], cwd='C:/proj')"`, 'app.py'],
-    [`cd "${R}" && sed -i s/a/b/ app.py && python -c "run(['make'], **{'cwd': 'C:/proj'})"`, 'app.py'],
-    [`cd "${R}" && sed -i s/a/b/ app.py && node -e "execSync('make', { cwd })"`, 'app.py'],
     [`cd "${R}" && sed -i s/a/b/ ../other/app.py`, '../other/app.py'],
     [`cd "${R}" && sed -i s/a/b/ D:app.py`, 'D:app.py'],
     [`cd "${R}" | sed -i s/a/b/ app.py`, 'app.py'],
-    [`cd "${R}" && git -C C:/proj apply x.diff && sed -i s/a/b/ app.py`, 'app.py'],
   ]) {
     await $.tool.call({ tool: 'Bash', command })
     const prompt = (await stop()) ?? ''
-    // Nothing placed under the folder at all (`R/../other/app.py` and `R/D:app.py` would still hold the name).
     expect([command, prompt.includes(name), prompt.includes(`${R}/`)]).toEqual([command, true, false])
     await stop(true)
   }
 })
 
-test('in PowerShell a Set-Location places cmdlet writes there, but never .NET ones, which keep the process folder', async ($, on) => {
+test('in PowerShell a Set-Location places no name outside scratch, cmdlet or .NET', async ($, on) => {
   const R = 'C:/Users/pat/Tools/repo'
   disk(on, {}, {}, [], [R])
   const { stop } = cycle($, on)
-  await $.tool.call({ tool: 'PowerShell', command: `Set-Location "${R}"; Set-Content -Path hooks/a.ps1 -Value x` } as never)
-  expect(((await stop()) ?? '').includes(`${R}/hooks/a.ps1`)).toBe(true)
-  await stop(true)
-  // A backslash outside quotes is not read here (a shell may read it otherwise): the name stays as written.
-  await $.tool.call({ tool: 'PowerShell', command: `Set-Location "${R}" && Set-Content -Path hooks\\b.ps1 -Value x` } as never)
-  const kept = (await stop()) ?? ''
-  expect([kept.includes('b.ps1'), kept.includes(`${R}/hooks`)]).toEqual([true, false])
-  await stop(true)
-  await $.tool.call({ tool: 'PowerShell', command: `Set-Location "${R}" && [IO.File]::WriteAllText('a.py', 'x')` } as never)
-  const prompt = (await stop()) ?? ''
-  expect([prompt.includes('a.py'), prompt.includes(`${R}/a.py`)]).toEqual([true, false])
+  for (const [command, name] of [
+    [`Set-Location "${R}"; Set-Content -Path hooks/a.ps1 -Value x`, 'hooks/a.ps1'],
+    [`Set-Location "${R}" && Set-Content -Path hooks\\b.ps1 -Value x`, 'b.ps1'],
+    [`Set-Location "${R}" && [IO.File]::WriteAllText('a.py', 'x')`, 'a.py'],
+  ]) {
+    await $.tool.call({ tool: 'PowerShell', command } as never)
+    const prompt = (await stop()) ?? ''
+    expect([command, prompt.includes(name), prompt.includes(`${R}/`)]).toEqual([command, true, false])
+    await stop(true)
+  }
 })
 
 test('a cd into a folder spelled as scratch that leads out of it places nothing, so nothing is dropped as scratch', async ($, on) => {
@@ -3897,7 +3881,7 @@ describe('the git guard', () => {
   test('a Python test written with a heredoc and run is not a commit: no check, no stop', async ($, on) => {
     const seen = world(on)
     const r = await $.tool.call({ tool: 'Bash', command: "cd /c/proj && cat > /tmp/t/fix.py <<'PYEOF'\ngit(repo, 'commit', '-q', '-m', 'first')\nPYEOF\npython -I /tmp/t/fix.py ." })
-    // The shadow look may ask which repository the folder is in (`rev-parse`): that is no commit check.
+    // Git's look may ask which repository the folder is in (`rev-parse`): that is no commit check.
     expect([r.deny, seen.ran, seen.calls.filter(c => c.startsWith('git ') && !c.includes(' rev-parse --show-toplevel')).length]).toEqual([undefined, true, 0])
   })
 
@@ -4444,7 +4428,7 @@ describe('churn', () => {
   })
 })
 
-describe('shadow look', () => {
+describe('git look', () => {
   const C = ['git', 'commit'].join(' ') // spelled apart, so the guard never reads this file's commands as one
   const rec = (letters: string, path: string) => `1 ${letters} N... 100644 100644 100644 h1 h2 ${path}`
   const status = (head: string, ...records: string[]) => [`# branch.oid ${head}`, '# branch.head main', ...records].map(r => `${r}\0`).join('')
@@ -4532,40 +4516,42 @@ describe('shadow look', () => {
     const isCode = (p: string) => /\.(?:ts|py)$/.test(p) && !/(^|\/)build\//.test(p)
     // A repository inside a `build` folder still has code.
     const r = compareWithGuess('C:/build/R', ['src/A.ts', 'run.log', '.claude/x.py', 'new.py'], ['c:\\build\\r\\src\\a.ts', 'C:/build/R/b.ts', 'C:/build/R/.claude/y.py'], true, isCode)
-    expect(r).toEqual({ gitOnly: ['C:/build/R/new.py'], guessOnly: ['C:/build/R/b.ts'] })
+    // Spelled in another case, src/A.ts may be another file (a case-sensitive folder): git's own name counts too.
+    expect(r).toEqual({ gitOnly: ['C:/build/R/src/A.ts', 'C:/build/R/new.py'], guessOnly: ['C:/build/R/b.ts'] })
   })
 
-  // Repositories at R (the session's) and O, as git and the disk show them, with the shadow record kept in
+  // Repositories at R (the session's) and O, as git and the disk show them, with the look's record kept in
   // `written` (its texts as written, and read back). A file's first look is before the command, each later
   // one after: only src/dirty.ts's time changes.
-  function repoWorld(on: On, statuses: Record<string, string[]>, opts: { fail?: string; ignored?: string; diff?: string; record?: string; oneAtATime?: boolean; together?: boolean; hang?: boolean; failOther?: boolean } = {}) {
+  function repoWorld(on: On, statuses: Record<string, string[]>, opts: { fail?: string; ignored?: string; diff?: string; record?: string; oneAtATime?: boolean; refuse?: boolean; together?: boolean; hang?: boolean; hangAfter?: boolean; failOther?: boolean; links?: string[]; hidden?: string } = {}) {
     const R = 'C:/work/repo'
     const O = 'C:/work/other'
     mock.env(on, { USERPROFILE: 'C:/Users/pat', TEMP, LOCALAPPDATA: 'C:/Users/pat/AppData/Local' })
     const files = [R, O].flatMap(root => ['src/dirty.ts', 'src/a.ts', 'src/new.py', 'logs/run.log', '.claude/x.py', 'src/b.ts', 'src/committed.ts'].map(f => `${root}/${f}`))
     const looks = new Map<string, number>()
     const norm = (raw: unknown) => String(raw).replace(/\\/g, '/').replace(/^.*?(?=[A-Za-z]:\/)/, '')
-    const SHADOW = 'C:/Users/pat/.claude/review-guard/shadow.jsonl'
+    const RECORD = 'C:/Users/pat/.claude/review-guard/looks.jsonl'
     on('fs.stat', (_$, e) => {
       const path = norm(e.path).replace(/\/\.$/, '')
       if (path === R || path === O || path === TEMP) return { value: { kind: 'dir' as const, size: 0, mtimeMs: 0, isLink: false, realPath: path } }
       if (!files.includes(path)) throw Object.assign(new Error(`ENOENT: ${e.path}`), { code: 'ENOENT' })
       const n = (looks.get(path) ?? 0) + 1
       looks.set(path, n)
-      return { value: { kind: 'file' as const, size: 10, mtimeMs: path.endsWith('dirty.ts') && n > 1 ? 2 : 1, isLink: false } }
+      return { value: { kind: 'file' as const, size: 10, mtimeMs: path.endsWith('dirty.ts') && n > 1 ? 2 : 1, isLink: (opts.links ?? []).includes(path), realPath: path } }
     })
     on('session.cwd', () => ({ value: R }))
     const seen = { calls: [] as string[], timeouts: [] as (number | undefined)[], written: [] as string[], logged: [] as string[], overlapped: [] as boolean[] }
     let otherAsked = 0
+    let statusCalls = 0
     const record = () => seen.written.at(-1) ?? opts.record ?? ''
     on('fs.read', (_$, e) => {
-      if (norm(e.path) === SHADOW) return { value: record() }
+      if (norm(e.path) === RECORD) return { value: record() }
       if (files.includes(norm(e.path))) return { value: 'x = 1' }
       throw Object.assign(new Error(`ENOENT: ${e.path}`), { code: 'ENOENT' })
     })
-    on('fs.exists', (_$, e) => ({ value: norm(e.path) === SHADOW && record() !== '' }))
+    on('fs.exists', (_$, e) => ({ value: norm(e.path) === RECORD && record() !== '' }))
     on('fs.write', (_$, e) => {
-      if (norm(e.path) === SHADOW) seen.written.push(e.text)
+      if (norm(e.path) === RECORD) seen.written.push(e.text)
       return { value: undefined }
     })
     on('process.run', async (_$, e) => {
@@ -4580,7 +4566,7 @@ describe('shadow look', () => {
         if (opts.fail) return ok('', 128, `fatal: ${opts.fail}`)
         if (opts.failOther && root === O) return ok('', 128, 'fatal: cannot read (other test)')
         // A git status that never answers: the look runs out of time while it is still running.
-        if (opts.hang) return new Promise<never>(() => {})
+        if (opts.hang || (opts.hangAfter && ++statusCalls > 1)) return new Promise<never>(() => {})
         if (opts.together && root === O) otherAsked++
         if (opts.together && root === R) {
           // The session's repository answers late: was the other one asked meanwhile (side by side)?
@@ -4593,11 +4579,18 @@ describe('shadow look', () => {
       if (line.includes('check-ignore')) {
         const names = String(e.init?.stdin ?? '').split('\0').filter(n => n !== '')
         // As for a name in a submodule: git refuses the whole call.
-        if (opts.oneAtATime && names.length > 1) return ok('', 128, 'fatal: Pathspec is in submodule')
+        if (opts.refuse || (opts.oneAtATime && names.length > 1)) return ok('', 128, 'fatal: Pathspec is in submodule')
         const hits = (opts.ignored ?? '').split('\0').filter(n => names.includes(n))
         return ok(hits.map(h => `${h}\0`).join(''), hits.length > 0 ? 0 : 1)
       }
       if (line.includes(' diff ')) return ok(opts.diff ?? '')
+      // Each file asked about as `git ls-files -v` tags it: tracked (`H`), or hidden (skip-worktree, `S`;
+      // assume-unchanged, `h`), as `hidden` says ("S path" or "h path"; a bare path is `S`).
+      if (line.includes('ls-files')) {
+        const hidden = new Map((opts.hidden ?? '').split('\0').filter(h => h !== '').map(h => /^[Sh] /.test(h) ? [h.slice(2), h[0]] : [h, 'S']))
+        const asked = e.argv.slice(e.argv.indexOf('--') + 1).map(a => a.replace(/^:\([^)]*\)/, ''))
+        return ok(asked.map(p => `${hidden.get(p) ?? 'H'} ${p}\0`).join(''))
+      }
       return ok('')
     })
     on('ui.log', (_$, e) => {
@@ -4607,44 +4600,60 @@ describe('shadow look', () => {
     const lines = () => record().trim().split('\n').filter(l => l !== '').map(l => JSON.parse(l))
     return { R, O, seen, lines }
   }
+  const list = (...paths: string[]) => ({ count: paths.length, paths })
+  // How often a prompt names a file, under any spelling that ends in `name`.
+  const times = (prompt: string, name: string) => prompt.split(name).length - 1
 
-  test('a command the guess cannot be sure of is looked at with git, and the record says where the two differ; the review is unchanged', async ($, on) => {
+  test('in a repository git\'s list replaces the guess: what only git saw is reviewed, a guessed name it did not see is dropped unless it ignores it', async ($, on) => {
     const before = status('h', rec('.M', 'src/dirty.ts'), rec('.M', 'src/a.ts'))
     const after = status('h', rec('.M', 'src/dirty.ts'), rec('.M', 'src/a.ts'), '? src/new.py', '? logs/run.log', '? .claude/x.py')
     const { R, seen, lines } = repoWorld(on, { 'C:/work/repo': [before, after] }, { ignored: 'src/b.ts\0' })
     const { stop } = cycle($, on)
-    await $.tool.call({ tool: 'Bash', command: `cd "${R}" && npm run fix && sed -i s/a/b/ src/b.ts` })
+    await $.tool.call({ tool: 'Bash', command: `cd "${R}" && npm run fix && sed -i s/a/b/ ${R}/src/b.ts ${R}/src/a.ts` })
     const prompt = (await stop()) ?? ''
-    // The review is the guess's: b.ts, not what only git saw.
-    expect([prompt.includes(`${R}/src/b.ts`), prompt.includes('src/a.ts'), prompt.includes('new.py')]).toEqual([true, false, false])
-    const list = (...paths: string[]) => ({ count: paths.length, paths })
-    expect(lines().at(-1)?.repos).toEqual([{ repo: R, agree: false, gitOnly: list(`${R}/src/dirty.ts`, `${R}/src/new.py`), guessOnly: list(), ignored: list(`${R}/src/b.ts`) }])
-    expect(lines().at(-1)?.unplaced).toBe(0)
+    // b.ts is ignored (git never lists it): kept. a.ts was not written: dropped. Logs and .claude: never code.
+    expect([`${R}/src/b.ts`, `${R}/src/dirty.ts`, `${R}/src/new.py`, 'src/a.ts', 'run.log', '.claude/x.py'].map(f => prompt.includes(f)))
+      .toEqual([true, true, true, false, false, false])
+    // The record keeps what disagreed.
+    expect(lines().at(-1)?.repos).toEqual([{ repo: R, agree: false, gitOnly: list(`${R}/src/dirty.ts`, `${R}/src/new.py`), guessOnly: list(`${R}/src/a.ts`), ignored: list(`${R}/src/b.ts`) }])
     // Every git run the look makes is held to its short limit, the filter check included.
     const gitRuns = seen.timeouts.filter((_t, i) => seen.calls[i]?.startsWith('git '))
     expect(gitRuns.length > 0 && gitRuns.every(t => t !== undefined && t <= GIT_TIMEOUT_MS)).toBe(true)
   })
 
+  test('a name written after the cd is reviewed once, under the full name git gives it; one git did not see stays as written', async ($, on) => {
+    const { R, lines } = repoWorld(on, { 'C:/work/repo': [status('h', rec('.M', 'src/dirty.ts')), status('h', rec('.M', 'src/dirty.ts'))] })
+    const { stop } = cycle($, on)
+    await $.tool.call({ tool: 'Bash', command: `cd "${R}" && npm run fix && sed -i s/a/b/ src/dirty.ts lib/gone.py` })
+    const prompt = (await stop()) ?? ''
+    expect([prompt.includes(`${R}/src/dirty.ts`), times(prompt, 'src/dirty.ts') === times(prompt, `${R}/src/dirty.ts`), prompt.includes('lib/gone.py')]).toEqual([true, true, true])
+    expect(lines().at(-1)?.unplaced).toBe(2)
+  })
+
   test('a commit adds what it took in that the command wrote, not files changed before it; a pull is not compared', async ($, on) => {
     const { R, lines } = repoWorld(on, { 'C:/work/repo': [status('a', rec('.M', 'src/a.ts')), status('b'), status('b'), status('c')] }, { diff: 'src/a.ts\0src/committed.ts\0' })
-    cycle($, on)
+    const { stop } = cycle($, on)
     await $.tool.call({ tool: 'Bash', command: `cd "${R}" && git add -A && ${C} -qm x` })
     await $.tool.call({ tool: 'Bash', command: `cd "${R}" && git pull` })
     const [committed, pulled] = lines().slice(-2).map(l => l.repos)
     expect(committed?.[0]?.gitOnly?.paths).toEqual([`${R}/src/committed.ts`])
     expect(pulled?.[0]?.skipped).toContain('moves HEAD')
+    const prompt = (await stop()) ?? ''
+    expect([prompt.includes('committed.ts'), prompt.includes('src/a.ts')]).toEqual([true, false])
   })
 
-  test('a cd into another repository looks at both, and each guessed name is compared in its own', async ($, on) => {
+  test('a cd into another repository looks at both, and each guessed name is matched in its own', async ($, on) => {
     const { R, O, lines } = repoWorld(on, { 'C:/work/repo': [status('h'), status('h')], 'C:/work/other': [status('h'), status('h', rec('.M', 'src/b.ts'))] })
-    cycle($, on)
+    const { stop } = cycle($, on)
     await $.tool.call({ tool: 'Bash', command: `cd "${O}" && npm run fix && sed -i s/a/b/ src/b.ts` })
     const repos = lines().at(-1)?.repos ?? []
-    expect(repos.map((r: { repo: string; agree: boolean }) => [r.repo, r.agree])).toEqual([[R, true], [O, true]])
+    expect(repos.map((r: { repo: string; agree: boolean }) => [r.repo, r.agree])).toEqual([[R, true], [O, false]])
+    const prompt = (await stop()) ?? ''
+    expect([prompt.includes(`${O}/src/b.ts`), times(prompt, 'src/b.ts') === times(prompt, `${O}/src/b.ts`), prompt.includes(`${R}/src/b.ts`)]).toEqual([true, true, false])
   })
 
   test('both repositories are looked at side by side, and each step of the look is timed in the record', async ($, on) => {
-    const { R, O, seen, lines } = repoWorld(on, { 'C:/work/repo': [status('h'), status('h')], 'C:/work/other': [status('h'), status('h')] }, { together: true })
+    const { R, O, seen, lines } = repoWorld(on, { 'C:/work/repo': [status('h'), status('h')], 'C:/work/other': [status('h'), status('h', '? src/new.py')] }, { together: true })
     cycle($, on)
     await $.tool.call({ tool: 'Bash', command: `cd "${O}" && npm run fix` })
     // Before and after the command, the other repository's status was asked while the session's waited.
@@ -4660,50 +4669,139 @@ describe('shadow look', () => {
       .toEqual(Array(12).fill(true))
   })
 
-  test('a repository git cannot open is recorded and logged, and the other is still compared', async ($, on) => {
+  test('a repository git cannot open is recorded and logged, its names stay as the guess has them, and the other is still compared', async ($, on) => {
     const { R, O, seen, lines } = repoWorld(on, { 'C:/work/repo': [status('h'), status('h'), status('h'), status('h')] }, { failOther: true })
-    cycle($, on)
-    for (let i = 0; i < 2; i++) await $.tool.call({ tool: 'Bash', command: `cd "${O}" && npm run fix` })
+    const { stop } = cycle($, on)
+    for (let i = 0; i < 2; i++) await $.tool.call({ tool: 'Bash', command: `cd "${O}" && npm run fix && sed -i s/a/b/ ${O}/src/b.ts` })
     // The one that failed comes first (it failed before the command), then each compared one.
     const repos = lines().at(-1)?.repos ?? []
     expect(repos.map((r: { repo: string; agree?: boolean; failed?: string }) => [r.repo, r.agree ?? r.failed?.includes('(other test)')])).toEqual([[O, true], [R, true]])
     // Recorded each time, logged once.
-    expect(seen.logged.filter(l => l.includes('(other test)')).length).toBe(1)
+    expect([lines().length, seen.logged.filter(l => l.includes('(other test)')).length]).toEqual([2, 1])
+    expect((await stop())?.includes(`${O}/src/b.ts`)).toBe(true)
   })
 
-  test('a look that runs out of time is recorded with its steps, the one still running with no time', async ($, on) => {
+  test('a look that runs out of time is recorded with its steps, the one still running with no time, and the guess stands', async ($, on) => {
     const clock = mock.clock(on)
     const { R, lines } = repoWorld(on, {}, { hang: true })
-    cycle($, on)
-    const call = $.tool.call({ tool: 'Bash', command: `cd "${R}" && npm run fix` })
+    const { stop } = cycle($, on)
+    const call = $.tool.call({ tool: 'Bash', command: `cd "${R}" && npm run fix && sed -i s/a/b/ ${R}/src/b.ts` })
     for (let i = 0; i < 10 && !lines().some(l => l.failed); i++) await clock.advance(1000)
     await call
-    const late = lines().find(l => String(l.failed ?? '').includes('took over 4 seconds'))
+    const late = lines().find(l => /took over [\d.]+ seconds/.test(String(l.failed ?? '')))
     const steps: { what: string; in?: string; ms?: number }[] = late?.steps?.before ?? []
     expect(steps.some(s => s.what === 'git status' && s.in === R && s.ms === undefined)).toBe(true)
     expect(steps.some(s => s.what === 'git config' && s.in === R && typeof s.ms === 'number')).toBe(true)
+    expect((await stop())?.includes(`${R}/src/b.ts`)).toBe(true)
   })
 
-  test('a guessed name outside the repository or with a `..` step loses no record; a name the guess could not place is only counted', async ($, on) => {
+  test('a guessed name outside every repository, with a `..` step, or after a cd the text can\'t follow, stays; a look that agrees is not recorded', async ($, on) => {
     const { R, lines } = repoWorld(on, { 'C:/work/repo': [status('h'), status('h'), status('h'), status('h')] })
-    cycle($, on)
-    await $.tool.call({ tool: 'Bash', command: `cd "${R}" && npm run fix && sed -i s/a/b/ /tmp/x.py ../x.ts` })
-    expect(lines().at(-1)?.repos?.[0]?.agree).toBe(true)
-    // A second cd the guess can't follow: its relative name is not compared against the session's folder.
+    const { stop } = cycle($, on)
+    await $.tool.call({ tool: 'Bash', command: `cd "${R}" && npm run fix && sed -i s/a/b/ C:/elsewhere/x.py ../x.ts` })
     await $.tool.call({ tool: 'Bash', command: `cd "${R}" && cd sub && npm run fix && sed -i s/a/b/ lib.py` })
-    expect([lines().at(-1)?.repos?.[0]?.agree, lines().at(-1)?.unplaced]).toEqual([true, 1])
+    const prompt = (await stop()) ?? ''
+    expect([prompt.includes('C:/elsewhere/x.py'), prompt.includes('../x.ts'), prompt.includes('lib.py')]).toEqual([true, true, true])
+    expect(lines()).toEqual([])
   })
 
-  test('when git refuses to say which of several names it ignores, each is asked on its own', async ($, on) => {
+  test('when git refuses to say which of several names it ignores, each is asked on its own; with no answer, none is dropped', async ($, on) => {
     const { R, lines } = repoWorld(on, { 'C:/work/repo': [status('h'), status('h')] }, { ignored: 'src/b.ts\0', oneAtATime: true })
-    cycle($, on)
-    await $.tool.call({ tool: 'Bash', command: `cd "${R}" && npm run fix && sed -i s/a/b/ src/b.ts src/a.ts` })
+    const { stop } = cycle($, on)
+    await $.tool.call({ tool: 'Bash', command: `cd "${R}" && npm run fix && sed -i s/a/b/ ${R}/src/b.ts ${R}/src/a.ts` })
     const repo = lines().at(-1)?.repos?.[0]
     expect([repo?.ignored?.paths, repo?.guessOnly?.paths]).toEqual([[`${R}/src/b.ts`], [`${R}/src/a.ts`]])
+    const prompt = (await stop()) ?? ''
+    expect([prompt.includes(`${R}/src/b.ts`), prompt.includes(`${R}/src/a.ts`)]).toEqual([true, false])
+  })
+
+  test('names git would not say are ignored or not stay in the review', async ($, on) => {
+    const { R, lines } = repoWorld(on, { 'C:/work/repo': [status('h'), status('h')] }, { refuse: true })
+    const { stop } = cycle($, on)
+    await $.tool.call({ tool: 'Bash', command: `cd "${R}" && npm run fix && sed -i s/a/b/ ${R}/src/b.ts ${R}/src/a.ts` })
+    expect(lines().at(-1)?.repos?.some((r: { partial?: string }) => r.partial?.includes('2 name(s)'))).toBe(true)
+    const prompt = (await stop()) ?? ''
+    expect([prompt.includes(`${R}/src/b.ts`), prompt.includes(`${R}/src/a.ts`)]).toEqual([true, true])
+  })
+
+  test('a guessed name git lists is never dropped: not when its file can\'t be read, nor under a folder it lists whole', async ($, on) => {
+    // src/gone.ts can't be read (so git's look has no time for it); vendor/lib/ is a repository nested in this one.
+    const { R } = repoWorld(on, { 'C:/work/repo': [status('h'), status('h', rec('.M', 'src/gone.ts'), '? vendor/lib/')] })
+    const { stop } = cycle($, on)
+    // Spelled in another case too: on Windows it is the same file.
+    await $.tool.call({ tool: 'Bash', command: `cd "${R}" && npm run fix && sed -i s/a/b/ ${R}/src/gone.ts ${R}/SRC/Gone.ts ${R}/vendor/lib/a.py ${R}/Vendor/Lib/b.py` })
+    const prompt = (await stop()) ?? ''
+    expect([`${R}/src/gone.ts`, `${R}/SRC/Gone.ts`, `${R}/vendor/lib/a.py`, `${R}/Vendor/Lib/b.py`].map(f => prompt.includes(f))).toEqual([true, true, true, true])
+  })
+
+  test('during a review, a fix the command names after its cd is the review\'s own, other writers or not', async ($, on) => {
+    const { R } = repoWorld(on, { 'C:/work/repo': [status('h', rec('.M', 'src/dirty.ts')), status('h', rec('.M', 'src/dirty.ts'))] })
+    const { out, edit, stop } = cycle($, on)
+    await edit(`${R}/src/dirty.ts`)
+    expect((await stop())?.includes('src/dirty.ts')).toBe(true)
+    out.agents = [{ id: 'r1', status: 'running' }]
+    expect(await stop(true)).toBe(undefined)
+    await $.tool.call({ tool: 'Bash', command: 'npm run watch', run_in_background: true })
+    await $.tool.call({ tool: 'Bash', command: `cd "${R}" && npm run fix && sed -i s/a/b/ src/dirty.ts` })
+    out.agents = [{ id: 'r1', status: 'completed' }]
+    expect(await stop()).toBe(undefined) // the review is over, and its fix is not sent back
+    expect(await stop()).toBe(undefined)
+  })
+
+  test('a guessed name is never dropped when it is a link, git hides its changes, or a commit took it in unread', async ($, on) => {
+    const { R } = repoWorld(on, { 'C:/work/repo': [status('h'), status('h'), status('a'), status('b')] }, { links: ['C:/work/repo/src/a.ts'], hidden: 'src/b.ts\0h src/new.py\0', diff: 'src/gone.ts\0' })
+    const { stop } = cycle($, on)
+    await $.tool.call({ tool: 'Bash', command: `cd "${R}" && npm run fix && sed -i s/a/b/ ${R}/src/a.ts ${R}/src/b.ts ${R}/src/new.py ${R}/src/committed.ts` })
+    await $.tool.call({ tool: 'Bash', command: `cd "${R}" && sed -i s/a/b/ ${R}/src/gone.ts && git add -A && ${C} -qm x` })
+    const prompt = (await stop()) ?? ''
+    // committed.ts is tracked and shows every change: git saw no write, so it is dropped (the control).
+    // b.ts is skip-worktree (`S`), new.py assume-unchanged (`h`): git hides their changes, so both stay.
+    expect([`${R}/src/a.ts`, `${R}/src/b.ts`, `${R}/src/new.py`, `${R}/src/gone.ts`, `${R}/src/committed.ts`].map(f => prompt.includes(f))).toEqual([true, true, true, true, false])
+  })
+
+  test('a guessed name git lists as taken out of the index is not dropped: git reports the deletion, not a rewrite', async ($, on) => {
+    const removed = status('h', rec('D.', 'src/a.ts'), '? src/a.ts')
+    const { R } = repoWorld(on, { 'C:/work/repo': [removed, removed] })
+    const { stop } = cycle($, on)
+    await $.tool.call({ tool: 'Bash', command: `cd "${R}" && npm run fix && sed -i s/a/b/ ${R}/src/a.ts` })
+    expect((await stop())?.includes(`${R}/src/a.ts`)).toBe(true)
+  })
+
+  test('a relative name under .claude that git saw is still reviewed: only code git counts replaces a name', async ($, on) => {
+    const { R } = repoWorld(on, { 'C:/work/repo': [status('h'), status('h', '? .claude/x.py')] })
+    const { stop } = cycle($, on)
+    await $.tool.call({ tool: 'Bash', command: `cd "${R}" && npm run fix && sed -i s/a/b/ .claude/x.py` })
+    expect((await stop())?.includes('.claude/x.py')).toBe(true)
+  })
+
+  test('with no cd, a relative name is matched in the session folder only when nothing else was writing', async ($, on) => {
+    const { R } = repoWorld(on, { 'C:/work/repo': [status('h'), status('h', '? src/new.py'), status('h', '? src/new.py'), status('h', '? src/new.py', '? src/b.ts')] })
+    const { stop } = cycle($, on)
+    await $.tool.call({ tool: 'Bash', command: 'npm run fix && sed -i s/a/b/ src/new.py' })
+    const first = (await stop()) ?? ''
+    expect([first.includes(`${R}/src/new.py`), times(first, 'src/new.py') === times(first, `${R}/src/new.py`)]).toEqual([true, true])
+    await stop(true)
+    // A command left running in the background may have written a src/b.ts: the guess's name stays too.
+    await $.tool.call({ tool: 'Bash', command: 'npm run watch', run_in_background: true })
+    await $.tool.call({ tool: 'Bash', command: 'npm run fix && sed -i s/a/b/ src/b.ts' })
+    const second = (await stop()) ?? ''
+    expect([second.includes(`${R}/src/b.ts`), times(second, 'src/b.ts') > times(second, `${R}/src/b.ts`)]).toEqual([true, true])
+  })
+
+  test('a look after the command that runs out of time is recorded, and the guess stands whole', async ($, on) => {
+    const clock = mock.clock(on)
+    const { R, lines } = repoWorld(on, { 'C:/work/repo': [status('h')] }, { hangAfter: true })
+    const { stop } = cycle($, on)
+    const call = $.tool.call({ tool: 'Bash', command: `cd "${R}" && npm run fix && sed -i s/a/b/ ${R}/src/a.ts lib.py` })
+    for (let i = 0; i < 10 && !lines().some(l => l.failed); i++) await clock.advance(1000)
+    await call
+    expect(lines().some(l => String(l.failed ?? '').startsWith('after the command: it took over'))).toBe(true)
+    const prompt = (await stop()) ?? ''
+    expect([prompt.includes(`${R}/src/a.ts`), prompt.includes('lib.py')]).toEqual([true, true])
   })
 
   test('a commit beside a script or tool that may pull is not compared; a background command marks later records', async ($, on) => {
-    const { R, lines } = repoWorld(on, { 'C:/work/repo': [status('a'), status('b'), status('b'), status('b')] }, { diff: 'src/committed.ts\0' })
+    const { R, lines } = repoWorld(on, { 'C:/work/repo': [status('a'), status('b'), status('b'), status('b', '? src/new.py')] }, { diff: 'src/committed.ts\0' })
     cycle($, on)
     await $.tool.call({ tool: 'Bash', command: `cd "${R}" && npm run update && ${C} -am x` })
     expect(lines().at(-1)?.repos?.[0]?.skipped).toContain('moves HEAD')
@@ -4712,11 +4810,40 @@ describe('shadow look', () => {
     expect(lines().at(-1)?.othersWriting).toBe(true)
   })
 
+  test('during a review, what only git saw while other writers were at work waits for a review of its own', async ($, on) => {
+    const { R } = repoWorld(on, { 'C:/work/repo': [status('h'), status('h', '? src/new.py')] })
+    const { out, edit, stop } = cycle($, on)
+    await edit(`${R}/src/a.ts`)
+    expect((await stop())?.includes('src/a.ts')).toBe(true)
+    out.agents = [{ id: 'r1', status: 'running' }]
+    expect(await stop(true)).toBe(undefined)
+    // Something left running in the background may still write: new.py may be its file.
+    await $.tool.call({ tool: 'Bash', command: 'npm run watch', run_in_background: true })
+    await $.tool.call({ tool: 'Bash', command: `cd "${R}" && npm run fix` })
+    out.agents = [{ id: 'r1', status: 'completed' }]
+    expect(await stop()).toBe(undefined) // the review is over
+    expect((await stop())?.includes(`${R}/src/new.py`)).toBe(true)
+  })
+
+  test('during a review, what only git saw with no other writer at work is the review\'s own fix', async ($, on) => {
+    const { R } = repoWorld(on, { 'C:/work/repo': [status('h'), status('h', '? src/new.py')] })
+    const { out, edit, stop } = cycle($, on)
+    await edit(`${R}/src/a.ts`)
+    expect((await stop())?.includes('src/a.ts')).toBe(true)
+    out.agents = [{ id: 'r1', status: 'running' }]
+    expect(await stop(true)).toBe(undefined)
+    await $.tool.call({ tool: 'Bash', command: `cd "${R}" && npm run fix` })
+    out.agents = [{ id: 'r1', status: 'completed' }]
+    expect(await stop()).toBe(undefined)
+    expect(await stop()).toBe(undefined)
+  })
+
   test('PowerShell is looked at too', async ($, on) => {
-    const { R, lines } = repoWorld(on, { 'C:/work/repo': [status('h'), status('h')] })
-    cycle($, on)
+    const { R, lines } = repoWorld(on, { 'C:/work/repo': [status('h'), status('h', '? src/new.py')] })
+    const { stop } = cycle($, on)
     await $.tool.call({ tool: 'PowerShell', command: `Set-Location "${R}"; npx prettier --write .` })
     expect(lines().at(-1)?.shell).toBe('powershell')
+    expect((await stop())?.includes(`${R}/src/new.py`)).toBe(true)
   })
 
   test('plain commands and background ones are not looked at: no git runs', async ($, on) => {
@@ -4727,19 +4854,19 @@ describe('shadow look', () => {
     expect(seen.calls.filter(c => c.startsWith('git '))).toEqual([])
   })
 
-  test('a look that fails is logged once for its reason and recorded each time, and the review goes on', async ($, on) => {
-    const { R, seen, lines } = repoWorld(on, {}, { fail: 'git timed out (shadow test)' })
+  test('a look that fails is logged once for its reason and recorded each time, and the guess stands', async ($, on) => {
+    const { R, seen, lines } = repoWorld(on, {}, { fail: 'git timed out (look test)' })
     const { stop } = cycle($, on)
-    await $.tool.call({ tool: 'Bash', command: `cd "${R}" && npm run fix && sed -i s/a/b/ src/b.ts` })
+    await $.tool.call({ tool: 'Bash', command: `cd "${R}" && npm run fix && sed -i s/a/b/ ${R}/src/b.ts` })
     await $.tool.call({ tool: 'Bash', command: `cd "${R}" && npm run fix` })
     expect((await stop())?.includes(`${R}/src/b.ts`)).toBe(true)
-    expect(seen.logged.filter(l => l.includes('(shadow test)')).length).toBe(1)
-    expect(lines().filter(l => String(l.failed ?? '').includes('(shadow test)')).length).toBe(2)
+    expect(seen.logged.filter(l => l.includes('(look test)')).length).toBe(1)
+    expect(lines().filter(l => String(l.failed ?? '').includes('(look test)')).length).toBe(2)
   })
 
   test('the record keeps only its last megabyte, so it can always be read back', async ($, on) => {
     const old = `${JSON.stringify({ at: 'x', pad: 'y'.repeat(1_000) })}\n`.repeat(3_000) // about 3 MB
-    const { R, seen, lines } = repoWorld(on, { 'C:/work/repo': [status('h'), status('h')] }, { record: old })
+    const { R, seen, lines } = repoWorld(on, { 'C:/work/repo': [status('h'), status('h', '? src/new.py')] }, { record: old })
     cycle($, on)
     await $.tool.call({ tool: 'Bash', command: `cd "${R}" && npm run fix` })
     expect((seen.written.at(-1)?.length ?? 0) <= 1024 * 1024).toBe(true)

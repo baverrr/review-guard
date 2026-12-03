@@ -9,9 +9,6 @@ import {
   inScratch,
   languageOf,
   type Paths,
-  runOnlyScripts,
-  startFolder,
-  COPIES,
   localPart,
   networkAllowed,
   report,
@@ -20,8 +17,6 @@ import {
   reviewPrompt,
   scanValue,
   settle,
-  shellWrites,
-  CHANGES_FOLDER,
   type FileKey,
   nativePath,
   nativeSpelling,
@@ -35,31 +30,12 @@ import { scannerSteps } from './scanners.ts'
 import { type ChurnRule, type Config, findingsFor, findScanners, githubRemotes, gitleaksScan, homeFrom, type Host, loadConfig } from './outgoing.ts'
 import { churned, churnNote, historyDir, historyFileName, historyFrom, withReview } from './churn.ts'
 import { type LeftOut, type StatusFile, statusDir, statusFileName } from './status.ts'
-import {
-  changedBetween,
-  committedFiles,
-  committedWrites,
-  compareWithGuess,
-  COMPARE_TEXT_UP_TO as SHADOW_TEXT_UP_TO,
-  type FileStat as RepoFileStat,
-  gitSubcommands,
-  headMove,
-  ignoredOf,
-  isFullPath,
-  lookAll,
-  MAX_ENTRIES as SHADOW_MAX_ENTRIES,
-  normalPath,
-  relativeTo,
-  repoFor,
-  underRoot,
-  repoOf,
-  type Snapshot as RepoSnapshot,
-  snapshot,
-} from './worktree.ts'
+import { asWriter, blankedSafely, prepareShell, runShell } from './shellwrites.ts'
 
 // review-guard:
 // 1. Remembers the code files Claude changes in a turn (not its own scratch files, nor a script a shell
-//    command only ran, which the status line names). When the turn ends, sends Claude back
+//    command only ran, which the status line names; what a shell command wrote is worked out in
+//    shellwrites.ts). When the turn ends, sends Claude back
 //    to review them with the pr-review-toolkit agents plus a security review for each language.
 //    The review also names the outside scanners installed here that suit the files (bandit, semgrep,
 //    zizmor, trivy), with commands to run.
@@ -401,7 +377,7 @@ async function envValue($: EngineInterface, name: string, read: () => Promise<st
 }
 
 /** How paths are spelled here (see `isWindows`). A variable that can't be read is logged once. */
-async function pathsHere($: EngineInterface): Promise<Paths> {
+export async function pathsHere($: EngineInterface): Promise<Paths> {
   const userProfile = await envValue($, 'USERPROFILE', () => $.env.get('USERPROFILE'))
   const home = await envValue($, 'HOME', () => $.env.get('HOME'))
   const os = await envValue($, 'OS', () => $.env.get('OS'))
@@ -443,7 +419,7 @@ export function isWindows(env: EnvFacts): boolean {
 }
 
 /** The machine's temp folders (TEMP, TMP, TMPDIR). One that can't be read is left out. */
-async function tempDirs($: EngineInterface): Promise<string[]> {
+export async function tempDirs($: EngineInterface): Promise<string[]> {
   const dirs = [await safely(() => $.env.get('TEMP')), await safely(() => $.env.get('TMP')), await safely(() => $.env.get('TMPDIR'))]
   return dirs.filter((d): d is string => d !== undefined && d.trim() !== '')
 }
@@ -452,7 +428,7 @@ async function tempDirs($: EngineInterface): Promise<string[]> {
  * Says on the status line which files were left out of the review and why, so no skip is silent, and
  * adds them to the status file. Never throws.
  */
-async function sayLeftOut($: EngineInterface, scratch: string[], onlyRun: string[], said?: string, inScript: string[] = []): Promise<void> {
+export async function sayLeftOut($: EngineInterface, scratch: string[], onlyRun: string[], said?: string, inScript: string[] = []): Promise<void> {
   const parts = [
     ...(scratch.length ? [`scratch ${scratch.map(p => p.replace(/^.*[\\/]/, '')).join(', ')}`] : []),
     ...(onlyRun.length ? [`only run ${onlyRun.join(', ')}`] : []),
@@ -476,7 +452,7 @@ let folderFailSaid = false // a session folder that could not be read is logged 
  * not put on the status line, which may hold a guard notice; a read that works again is logged too, so a
  * later failure is logged again.
  */
-async function sessionFolder($: EngineInterface): Promise<string | undefined> {
+export async function sessionFolder($: EngineInterface): Promise<string | undefined> {
   try {
     const folder: unknown = await $.session.cwd()
     if (typeof folder === 'string' && folder.trim() !== '') {
@@ -550,7 +526,7 @@ function ownFolderCut($: EngineInterface): void {
  * one dropped past the cap is logged once. Before the saved state is read back, the mark is kept in memory
  * only and joined to the saved list when it is read, so a mark alone never ends a saved review.
  */
-async function inOwnFolder($: EngineInterface, id: string): Promise<void> {
+export async function inOwnFolder($: EngineInterface, id: string): Promise<void> {
   await ensureLoaded($)
   if (ownFolder.at(-1) === id) return
   const before = ownFolder.filter(x => x !== id).length + 1
@@ -662,9 +638,11 @@ function joinFiles(...lists: Record<string, string>[]): Record<string, string> {
  * `agentId`: the agent that made the change, when not the main loop. During a review, an
  * agent that is other work (`othersAtStart`) has its files wait for a review of their own instead of
  * counting as the review's fixes, and so does one that joined the review (`joined`) for any file not
- * under review. Returns the scratch files left out.
+ * under review. `fromOthers`: the files may be another writer's (git saw them change while other edits
+ * or commands were under way): during a review they wait for one of their own too, so another's edit is
+ * never taken for the review's fix and dropped with it. Returns the scratch files left out.
  */
-async function remember($: EngineInterface, changed: [string, string][], writer: Writer, keepScratch = false, agentId?: string, sameFolder = true): Promise<string[]> {
+export async function remember($: EngineInterface, changed: [string, string][], writer: Writer, keepScratch = false, agentId?: string, sameFolder = true, fromOthers = false): Promise<string[]> {
   if (changed.length === 0) return []
   // During a review: other work's edits wait for their own review, and so do an agent's that joined the
   // review, except to the files under review (those are its fixes). Paths are compared as `samePath`
@@ -696,7 +674,7 @@ async function remember($: EngineInterface, changed: [string, string][], writer:
   // Into `map` under its stored key (`keyOf`), or the key the same file already has there (`addFile`).
   const put = (map: Record<string, string>, path: string, lang: string) => addFile(map, keyOf(path, rules.spelling), lang)
   const queueFor = (c: Cycle, path: string) =>
-    c.reviewing && agentId !== undefined && (c.othersAtStart.includes(agentId) || (c.joined.includes(agentId) && !underReview(c, path)))
+    c.reviewing && (fromOthers || (agentId !== undefined && (c.othersAtStart.includes(agentId) || (c.joined.includes(agentId) && !underReview(c, path)))))
       ? c.othersChanged
       : c.changed
   if (keepScratch) {
@@ -872,7 +850,7 @@ async function handOn($: EngineInterface, by: string | undefined, id: string, be
  * The home folder (`homeFrom`: USERPROFILE first on Windows, HOME first elsewhere), or undefined. Never
  * throws; a variable that can't be read is logged once (`pathsHere`).
  */
-async function homeDir($: EngineInterface): Promise<string | undefined> {
+export async function homeDir($: EngineInterface): Promise<string | undefined> {
   return homeFrom(await pathsHere($))
 }
 
@@ -880,7 +858,7 @@ async function homeDir($: EngineInterface): Promise<string | undefined> {
  * The engine as the outgoing check's `Host` (hooks/outgoing.ts): the same check the MCP server runs
  * through Node, here through `$`.
  */
-function hostOf($: EngineInterface): Host {
+export function hostOf($: EngineInterface): Host {
   return {
     run: (argv, init) => $.process.run(argv, init),
     read: path => $.fs.read(path),
@@ -890,667 +868,6 @@ function hostOf($: EngineInterface): Host {
   }
 }
 
-/** A run script's file as it was just before the command: its spelling in the command, place, time and size. */
-type Snapshot = { script: string; place: string; mtimeMs: number; size: number; text?: string }
-
-/** A plain file's time and size, or undefined for a link, a folder, or one that can't be found or read. */
-async function fileState($: EngineInterface, place: string): Promise<{ mtimeMs: number; size: number } | undefined> {
-  const stat = await Promise.resolve().then(() => $.fs.stat(place)).catch(() => undefined)
-  return stat?.kind === 'file' && !stat.isLink ? { mtimeMs: stat.mtimeMs, size: stat.size } : undefined
-}
-
-// A script up to this size is also compared by its text, so a copy that keeps both time and size
-// (`cp -p`, `rsync -a`, `touch -r` after a write) still shows. Larger ones are compared by time and size.
-const COMPARE_TEXT_UP_TO = 512 * 1024
-
-/** A run script's text, when it is small enough to compare; undefined otherwise or when it can't be read. */
-async function scriptText($: EngineInterface, place: string, size: number): Promise<string | undefined> {
-  if (size > COMPARE_TEXT_UP_TO) return undefined
-  return Promise.resolve().then(() => $.fs.read(place)).then(t => (typeof t === 'string' ? t : undefined)).catch(() => undefined)
-}
-
-/**
- * Before a shell command runs: the files of the scripts it only runs (`runOnlyScripts`), as they are now.
- * None for a command run in the background, which has not finished when the hook looks again. Never
- * throws: a failure means no snapshots, so nothing is left out of the review.
- */
-async function snapshotRunScripts($: EngineInterface, command: string, background: boolean, powershell: boolean): Promise<Snapshot[]> {
-  if (background) return []
-  try {
-    const out: Snapshot[] = []
-    for (const [script, place] of runOnlyScripts(command, await pathsHere($), powershell)) {
-      const state = await fileState($, place)
-      if (!state) continue
-      const text = await scriptText($, place, state.size)
-      // A small script whose text can't be read can't be shown unchanged: it stays in the review.
-      if (state.size <= COMPARE_TEXT_UP_TO && text === undefined) continue
-      out.push({ script, place, ...state, text })
-    }
-    return out
-  } catch {
-    return []
-  }
-}
-
-/**
- * After the command: the scripts from `before` whose file is as it was (same time and size, the same text
- * when it is small, still a plain file). The command only ran those. Comparing a file with itself needs no
- * clock, so a network share's clock can't fool it, and a copy, move, link, download or `touch` that
- * changed the file shows. (A copy of exactly the same text over it would not, and needs no review.)
- */
-async function untouched($: EngineInterface, before: readonly Snapshot[]): Promise<Set<string>> {
-  const out = new Set<string>()
-  for (const b of before) {
-    const now = await fileState($, b.place)
-    if (!now || now.mtimeMs !== b.mtimeMs || now.size !== b.size) continue
-    if (b.size <= COMPARE_TEXT_UP_TO && (await scriptText($, b.place, now.size)) !== b.text) continue
-    out.add(b.script)
-  }
-  return out
-}
-
-// A shell result that came back while its command may still run: put in the background by the user,
-// by a timeout, by a turn abort or to deliver a message. Its files can't be compared yet.
-const STILL_RUNNING = ['backgroundTaskId', 'backgroundedByUser', 'backgroundedByTurnAbort', 'backgroundedToDeliverMessage', 'timedOutAfterMs', 'interrupted'] as const
-const mayStillRun = (result: { result?: unknown }) => {
-  const r = result.result
-  return typeof r === 'object' && r !== null && STILL_RUNNING.some(k => Boolean((r as Record<string, unknown>)[k]))
-}
-
-/** `shellWrites(command, scratchFile)`, or `all` (every write, nothing blanked) if that throws; a throw is logged. */
-export function blankedSafely($: EngineInterface, command: string, scratchFile: (target: string) => boolean, all: string[]): string[] {
-  try {
-    return shellWrites(command, scratchFile)
-  } catch (err) {
-    logLine($, `review-guard: a scratch script's text was kept in the review: it could not be read (${whyOf(err)})`)
-    return all
-  }
-}
-
-/**
- * For `shellWrites` in Bash: whether a redirect target, as the command spells it after its leading
- * variables are filled in, is a file in Claude's scratch folders (`inScratch`). Only a full path with no
- * variable, `~` or backtick left counts: where a relative name or `$TEMP` leads in the shell that ran it
- * (a failed `cd`, a profile that sets TEMP) is not known here.
- */
-async function scratchTargets($: EngineInterface): Promise<(target: string) => boolean> {
-  const { windows } = await pathsHere($)
-  const rules = rulesFor('bash', windows)
-  const temp = await tempDirs($)
-  return target => !/[$`~]/.test(target) && /^(?:[A-Za-z]:)?[\\/]/.test(target) && inScratch(target, temp, rules)
-}
-
-/**
- * Before a shell command runs: the folder it starts in, when it surely does, and whether that is Claude's
- * scratch folder. That is a command whose first part is `cd` into a full folder (`cd "C:/repo" && ... >
- * a.py`, `cd "$LOCALAPPDATA/Temp/claude/.../scratchpad" && ... > body.html`, `startFolder`), where that
- * folder is already there and can be entered (so the cd can't fail and leave a later write in the folder
- * the shell was in, even after a `;`, and the command can't make it first), the cd's word is one the shell expands as
- * `startFolder` reads it (no `$` or `~` in single quotes, no `~` in double quotes), and nothing after it
- * changes folder in any way `CHANGES_FOLDER` knows (`os.chdir`, `git -C`, `--cwd`, another cd). `scratch`
- * is whether the folder is Claude's scratch folder both as written and with every link followed.
- * Undefined otherwise, for a command run in the background, or on any failure: then every name stays as
- * written. Never throws.
- */
-let startDirFailSaid = false // a start-folder check that threw is logged once per load of the module
-
-/** The folder a shell command surely starts in (`startDir`), whether it is scratch, and how its paths read. */
-type Start = { base: string; scratch: boolean; windows: boolean }
-
-async function startDir($: EngineInterface, command: string, powershell: boolean, background: boolean): Promise<Start | undefined> {
-  if (background) return undefined
-  // .NET calls in PowerShell (`[IO.File]::WriteAllText('a.py', ...)`) read a relative name against the
-  // process's own folder, which a Set-Location does not move: such a name is not in the start folder.
-  if (powershell && /\[(?:System\.)?IO\.|WriteAll(?:Text|Lines|Bytes)|Environment\]::CurrentDirectory/i.test(command)) return undefined
-  try {
-    const paths = await pathsHere($)
-    const base = startFolder(command, paths, powershell)
-    if (base === undefined) return undefined
-    const cd = /^\s*(?:cd|chdir|Set-Location|sl)\s+("[^"]*"|'[^']*'|[^\s;&|]+)/i.exec(command)
-    const word = cd?.[1] ?? ''
-    if (!cd || (word.startsWith("'") && /[$~]/.test(word)) || (word.startsWith('"') && word.includes('~'))) return undefined
-    // An unquoted variable holding a space or a wildcard is split or globbed, and the cd may fail.
-    if (!word.startsWith('"') && word.includes('$') && /[\s*?[]/.test(base)) return undefined
-    const rest = command.slice(cd[0].length)
-    // A cd piped on (`cd X | ...`, `cd X || ...`) moves only a subshell, or runs what follows when it fails.
-    if (/^\s*\|/.test(rest) || CHANGES_FOLDER.test(rest)) return undefined
-    // Programs that write into a folder they are given (`patch -d`, `unzip -d`), a program named by a
-    // variable (`$c$d /c/proj` is a cd), or a bare folder run as a cd (`shopt -s autocd`).
-    if (/\b(?:patch|unzip)\b[^;&|\n]*\s-d/.test(rest) || /(?:^|[;&|\n({]\s*)["']?\$/.test(rest) || /\bautocd\b/.test(rest)) return undefined
-    // The folder, and where it really is (every link followed), must both be Claude's scratch folder; the
-    // temp folders count as they are written and as they really are (macOS's /var is /private/var).
-    const temp = await tempDirs($)
-    const real = async (p: string) => (await Promise.resolve().then(() => $.fs.stat(p, { resolve: true })).catch(() => undefined))
-    const roots = [...temp, ...(await Promise.all(temp.map(async t => (await real(t))?.realPath))).filter((r): r is string => r !== undefined)]
-    const rules = rulesFor(powershell ? 'powershell' : 'bash', paths.windows)
-    const stat = await real(base)
-    if (stat?.kind !== 'dir' || stat.realPath === undefined) return undefined
-    // A folder the cd can't enter (no right to pass through it, which listing does not need on Linux):
-    // then a write after a `;` or a new line would land in the folder the shell was in. Reaching `base/.`
-    // needs that right, and reads no entries.
-    if (!(await Promise.resolve().then(() => $.fs.stat(`${base}/.`)).then(() => true, () => false))) return undefined
-    // Scratch as written and as it really is, or neither: a folder spelled as scratch that leads out of it
-    // (or one whose real place can't be told apart) places nothing, so its writes are never dropped as scratch.
-    const asWritten = inScratch(`${base}/x`, roots, rules)
-    if (asWritten !== inScratch(`${stat.realPath.replace(/\\/g, '/')}/x`, roots, rules)) return undefined
-    return { base, scratch: asWritten, windows: paths.windows }
-  } catch (err) {
-    if (!startDirFailSaid) {
-      startDirFailSaid = true
-      logLine($, `review-guard: could not tell which folder a command starts in (${whyOf(err)}), so its files are reviewed under the names it wrote`)
-    }
-    return undefined
-  }
-}
-
-/**
- * The names a command wrote, its relative ones placed in the folder it starts in (`startDir`), so the
- * review and the project's history name the file there, not one in the session's folder. In the scratch
- * folder a bare file name (`body.html`, `./notes.py`) goes in `names`, so `remember` leaves it out as
- * scratch and says so; one with a folder in it may go through a link out of the scratch folder
- * (`link/a.py`), so it goes in `keep`, to be reviewed. Outside scratch a name with folders (`hooks/a.ts`)
- * is placed too, and goes in `keep` like every name placed there, so it is never left out as scratch. Never a
- * name with a `:` (`D:a.ts` is in D's own current folder, `FileSystem::D:/x`), a `.` or `..` step after a
- * leading `./` (through a link `..` may be elsewhere), a `~` or `$` (not filled in here), or off Windows a
- * `\`; those, and full names, stay as written.
- */
-function placeInStart(names: string[], start: Start | undefined): { names: string[]; keep: string[] } {
-  if (start === undefined) return { names, keep: [] }
-  // A `\` divides folders only on Windows; elsewhere it is part of a file name, and such a name stays as written.
-  const sep = start.windows ? /[\\/]/ : /\//
-  const bare = (p: string) => /^[^\\/:~$]+$/.test(p) && p !== '..' && p !== '.'
-  const relative = (p: string) =>
-    /^[^\\/:~$][^:~$]*$/.test(p) && (start.windows || !p.includes('\\')) && !p.split(sep).some(part => part === '..' || part === '.' || part === '')
-  const lead = start.windows ? /^(?:\.[\\/])+/ : /^(?:\.\/)+/
-  const placed: string[] = []
-  const keep: string[] = []
-  for (const p of names) {
-    const name = p.replace(lead, '')
-    const full = `${start.base}/${start.windows ? name.replace(/\\/g, '/') : name}`
-    if (start.scratch && bare(name)) placed.push(full)
-    // In scratch, a name with folders may go through a link out of it (`link/a.py`): it is reviewed, under
-    // its name in the scratch folder, never left out as scratch.
-    // Outside scratch a placed name is kept too: through a folder of its own it may be spelled as scratch
-    // (`cd /tmp && ... claude/x/a.py`), and it is still the command's own write, to be reviewed.
-    else if (relative(name)) keep.push(full)
-    else placed.push(p)
-  }
-  return { names: placed, keep }
-}
-
-
-// --- The shadow look (0.5.0): what git says a shell command changed, next to the text guess -------------
-//
-// Since 0.5.1 the repositories are looked at side by side, and each record says where its time went (`Step`).
-// For a command whose writes the guess can't be sure of (`unsure`), `shadowBefore` takes `git status` of the
-// repositories it may touch, and `shadowAfter` takes it again once the command is done, compares the two
-// (worktree.ts), and records how that compares with the guess in ~/.claude/review-guard/shadow.jsonl. The
-// review still uses the guess: this changes nothing that is reviewed. Once the record shows the look agrees
-// apart from the guess's known misses, it replaces the guess inside repositories (docs/shell-writes-redesign.md).
-
-/**
- * The repositories a command may touch, as they were just before it ran, and what else was writing then:
- * `running`, the other edits and shell commands under way; `done`, how many had finished (`asWriter`). And
- * the before look's steps (all finished), with how many were not kept (`MAX_STEPS`).
- */
-type Shadow = { snaps: RepoSnapshot[]; failed: { folder: string; why: string }[]; running: number; done: number; runsOthers: boolean; steps: Step[]; dropped: number }
-
-// Edits and shell commands under way, and finished, in this session (`asWriter`): a file another one wrote
-// while a command ran shows in git as that command's, so the record says when that may have happened.
-let writersRunning = 0
-let writersDone = 0
-// When this session last left a shell command running past its call (in the background, timed out): it may
-// still be writing, so a look in the next half hour says others may be writing.
-let backgroundAt = 0
-const BACKGROUND_WRITES_MS = 30 * 60_000
-async function asWriter<T>(f: () => Promise<T>): Promise<T> {
-  writersRunning++
-  try {
-    return await f()
-  } finally {
-    writersRunning--
-    writersDone++
-  }
-}
-
-// Programs that write files the command's text never names: formatters and fixers, and task runners where
-// they start a command (a `make` in a message is not one).
-const WRITING_TOOLS = /\b(?:prettier|black|ruff|eslint|biome|gofmt|rustfmt|autopep8|isort|yapf|clang-format|dprint)\b|\b(?:npm|pnpm|yarn|bun)\s+(?:run|exec|x)\b|\b(?:npx|bunx)\b|(?:^|[;&|\n(]\s*)(?:make|just|task)\b|\bcargo\s+(?:fmt|fix|clippy)\b|\bgo\s+(?:fmt|generate|mod)\b/i
-
-/** Whether the guess can't be sure what a command wrote: it changes folder, runs a script or a writing tool, commits, or (PowerShell) calls .NET. */
-function unsure(command: string, powershell: boolean, runScripts: readonly Snapshot[]): boolean {
-  return CHANGES_FOLDER.test(command) || runScripts.length > 0 || WRITING_TOOLS.test(command) || gitSubcommands(command).includes('commit') ||
-    (powershell && /\[(?:System\.)?IO\.|WriteAll(?:Text|Lines|Bytes)/i.test(command))
-}
-
-// A folder's repository root, kept for a while: each look costs a run of git. A folder in none is kept for
-// less, so a `git init` there is soon seen.
-const REPO_CACHE_MS = 5 * 60_000
-const NO_REPO_CACHE_MS = 30_000
-// A lookup that failed (git missing or too slow) is kept as long as "no repository", and fails again from
-// the cache: each command records it, but doesn't wait on git again for it.
-const repoCache = new Map<string, { root: string | undefined; at: number; error?: unknown }>()
-
-async function cachedRepo(host: Host, folder: string, windows: boolean): Promise<string | undefined> {
-  const key = normalPath(folder, windows)
-  const hit = repoCache.get(key)
-  if (hit && Date.now() - hit.at < (hit.root === undefined ? NO_REPO_CACHE_MS : REPO_CACHE_MS)) {
-    // Said as cached, so the record doesn't count one failure as many.
-    if (hit.error !== undefined) throw new Error(`${whyOf(hit.error)} (cached from an earlier look)`)
-    return hit.root
-  }
-  if (repoCache.size > 200) repoCache.clear()
-  try {
-    const root = await repoOf(host, folder)
-    repoCache.set(key, { root, at: Date.now() })
-    return root
-  } catch (err) {
-    repoCache.set(key, { root: undefined, at: Date.now(), error: err })
-    throw err
-  }
-}
-
-// What went wrong with the shadow look, each kind of trouble logged once per load of the module (it is
-// recorded each time): a look that failed, and a record that could not be written, apart.
-const shadowSaid = new Set<string>()
-function sayShadowOnce($: EngineInterface, kind: string, text: string): void {
-  if (shadowSaid.has(kind) || shadowSaid.size >= 100) return
-  shadowSaid.add(kind)
-  logLine($, text)
-}
-
-/** A failure's reason without what changes from run to run (counts, folders, quoted text), to log each kind once. */
-function reasonKind(why: string): string {
-  return why.replace(/"[^"]*"|'[^']*'|[A-Za-z]:[\\/]\S*|\/\S+|\d+/g, '#').slice(0, 80)
-}
-
-// The record keeps its last lines up to this many characters (at most 3 MiB as UTF-8): under the engine's
-// read limit (4 MiB), so it can always be read back and added to. Each line names at most `SHADOW_PATHS` paths per list, with the count.
-const SHADOW_KEEP_BYTES = 1024 * 1024
-const SHADOW_PATHS = 50
-
-/** Up to `SHADOW_PATHS` of `paths`, and how many there were. */
-const listed = (paths: string[]) => ({ count: paths.length, paths: paths.slice(0, SHADOW_PATHS) })
-
-/** Adds one line to the shadow record, keeping its last `SHADOW_KEEP_BYTES` characters. Never throws. */
-async function recordShadow($: EngineInterface, entry: Record<string, unknown>): Promise<void> {
-  try {
-    const home = await homeDir($)
-    if (home === undefined) return
-    const path = `${home}/.claude/review-guard/shadow.jsonl`
-    // Read, add, write: two commands ending at the same moment may lose a line, which a sample can spare.
-    // A record that can't be read back (too big, damaged) is started again, and that is said.
-    let old = ''
-    if (await $.fs.exists(path)) {
-      old = await Promise.resolve().then(() => $.fs.read(path)).then(t => (typeof t === 'string' ? t : '')).catch(err => {
-        sayShadowOnce($, 'reread', `review-guard: the shadow record could not be read back (${whyOf(err)}), so it was started again`)
-        return ''
-      })
-    }
-    const lines = old.split('\n').filter(l => l.trim() !== '')
-    lines.push(JSON.stringify({ at: new Date().toISOString(), ...entry }))
-    let bytes = 0
-    let keep = lines.length
-    while (keep > 0 && bytes + (lines[keep - 1]?.length ?? 0) + 1 <= SHADOW_KEEP_BYTES) bytes += (lines[--keep]?.length ?? 0) + 1
-    await $.fs.write(path, `${lines.slice(Math.min(keep, lines.length - 1)).join('\n')}\n`)
-  } catch (err) {
-    sayShadowOnce($, 'record', `review-guard: could not write the shadow record (${whyOf(err)}); the review is not affected`)
-  }
-}
-
-/** `extra` goes into the record too: the steps (`StepsOf`), and the repositories that failed before. */
-async function shadowFailed($: EngineInterface, stage: string, err: unknown, extra: Record<string, unknown> = {}): Promise<undefined> {
-  sayShadowOnce($, `look ${stage} ${reasonKind(whyOf(err))}`, `review-guard: the shadow look at what a command changed failed ${stage} (${whyOf(err)}); the review is not affected`)
-  await recordShadow($, { failed: `${stage}: ${whyOf(err)}`, ...extra })
-  return undefined
-}
-
-// A look never holds a command up longer than this, before it or after: past it, the command goes on
-// unlooked at, and the look stops at its next step (`Stop`) without recording anything more.
-const SHADOW_LOOK_MS = 4_000
-// How much longer a look that is already writing its record holds the command up, at most.
-const SHADOW_RECORD_GRACE_MS = 1_000
-
-/**
- * One timed step of a look, for the record: what ran (each git run, as `git status`, `git config` (the
- * filter check before a status or diff), `git rev-parse`, `git diff` or `git check-ignore`; and `look`, one
- * repository's whole look, its file reads included), in which folder, when it started (`at`, milliseconds
- * into the look) and how long it took (`ms`; none when the look ran out of time while it was still running).
- * Times are the wall clock's, whatever clock the engine gives. At most `MAX_STEPS` are kept, the rest counted.
- */
-type Step = { what: string; in?: string; at: number; ms?: number }
-const MAX_STEPS = 120
-
-/**
- * A look under way: `over` once it ran out of time (`shadowInTime`), when it reads and records nothing more;
- * `recording` once it has started writing its record, which then finishes, cap or not (so no second, late
- * line). Its steps so far, timed from `startedAt`, and how many more there were than `MAX_STEPS`.
- */
-type Stop = { over: boolean; recording: boolean; startedAt: number; steps: Step[]; dropped: number }
-
-/** What a record keeps of a look's steps: copies, so a step still running when it was taken stays without `ms`. */
-type StepsOf = { steps: { before?: Step[]; after?: Step[] }; stepsDropped?: number }
-const frozen = (steps: readonly Step[]): Step[] => steps.map(s => ({ ...s }))
-function stepsOf(stop: Stop, which: 'before' | 'after', before?: Shadow): StepsOf {
-  const dropped = stop.dropped + (before?.dropped ?? 0)
-  return { steps: { ...(before ? { before: before.steps } : {}), [which]: frozen(stop.steps) }, ...(dropped > 0 ? { stepsDropped: dropped } : {}) }
-}
-
-/** Runs `f` as a step of the look `stop`, timed. */
-async function timed<T>(stop: Stop, what: string, where: string | undefined, f: () => Promise<T>): Promise<T> {
-  const step: Step = { what, ...(where !== undefined ? { in: where } : {}), at: Date.now() - stop.startedAt }
-  if (stop.steps.length < MAX_STEPS) stop.steps.push(step)
-  else stop.dropped++
-  try {
-    return await f()
-  } finally {
-    step.ms = Date.now() - stop.startedAt - step.at
-  }
-}
-
-/** The git subcommand and folder (`-C`) of a git argv, past its options; undefined for another program. */
-function gitStep(argv: readonly string[]): { what: string; in?: string } | undefined {
-  if (!/(?:^|[\\/])git(?:\.exe)?$/i.test(argv[0] ?? '')) return undefined
-  let dir: string | undefined
-  for (let i = 1; i < argv.length; i++) {
-    const a = argv[i] ?? ''
-    if (a === '-C') dir = argv[++i]
-    else if (a === '-c') i++
-    else if (!a.startsWith('-')) return { what: `git ${a}`, ...(dir !== undefined ? { in: dir } : {}) }
-  }
-  return { what: 'git', ...(dir !== undefined ? { in: dir } : {}) }
-}
-
-/** `host` with each git run timed as a step of `stop`. */
-function timedHost(host: Host, stop: Stop): Host {
-  return {
-    ...host,
-    run: (argv, init) => {
-      const step = gitStep(argv)
-      return step ? timed(stop, step.what, step.in, () => host.run(argv, init)) : host.run(argv, init)
-    },
-  }
-}
-
-/** What an after look gives back when it finished in time (it has nothing else to give). */
-const SHADOW_DONE = Symbol('shadow look done')
-const SHADOW_LATE = Symbol('shadow look late')
-
-/**
- * `look(stop)`, or undefined once `SHADOW_LOOK_MS` have passed: then `stop.over` is set, and that is
- * recorded (with `late(stop)` too) and logged once. A look already writing its record is waited for instead.
- * Never throws.
- */
-async function shadowInTime<T>($: EngineInterface, stage: string, look: (stop: Stop) => Promise<T>, late: (stop: Stop) => Record<string, unknown>): Promise<T | undefined> {
-  const stop: Stop = { over: false, recording: false, startedAt: Date.now(), steps: [], dropped: 0 }
-  const over = new AbortController()
-  const timer = Promise.resolve()
-    .then(() => $.clock.sleep(SHADOW_LOOK_MS, { signal: over.signal }))
-    .then(() => SHADOW_LATE, err => {
-      // Aborted: the look was first. Any other failure leaves the look with no time limit but its git runs' own.
-      if (!over.signal.aborted) sayShadowOnce($, 'clock', `review-guard: the shadow look has no time limit: the clock failed (${whyOf(err)}); the review is not affected`)
-      return new Promise<never>(() => {})
-    })
-  try {
-    const looking = look(stop)
-    const won = await Promise.race([looking, timer])
-    if (won !== SHADOW_LATE) return won as T
-    // Past its writing of the record, the look is as good as done: one line for this command, not two. It
-    // gets a little longer to write it, then the command goes on and the write finishes on its own.
-    if (stop.recording) {
-      const grace = new AbortController()
-      try {
-        const late = Promise.resolve()
-          .then(() => $.clock.sleep(SHADOW_RECORD_GRACE_MS, { signal: grace.signal }))
-          .then(() => SHADOW_LATE, () => new Promise<never>(() => {}))
-        const done = await Promise.race([looking, late])
-        return done === SHADOW_LATE ? undefined : (done as T)
-      } finally {
-        grace.abort()
-      }
-    }
-    stop.over = true
-    // Recorded while the command goes on: writing the record is no reason to hold it up longer. Its steps,
-    // as they were now, say where the time went (one with no `ms` was still running).
-    void shadowFailed($, stage, new Error(`it took over ${SHADOW_LOOK_MS / 1000} seconds`), late(stop))
-    return undefined
-  } catch (err) {
-    // The looks catch everything themselves; should one throw all the same, it is said, not lost.
-    sayShadowOnce($, 'look threw', `review-guard: the shadow look failed ${stage} (${whyOf(err)}); the review is not affected`)
-    return undefined
-  } finally {
-    over.abort()
-  }
-}
-
-/**
- * A file as the look sees it: `fileState`, with its text when asked and small enough (not for a file that
- * holds a NUL: a binary one, compared by time and size). Nothing once the look is over (`stop`).
- */
-async function lookAt($: EngineInterface, path: string, withText: boolean, stop: Stop): Promise<RepoFileStat> {
-  if (stop.over) return undefined
-  const state = await fileState($, path)
-  if (!state || !withText || state.size > SHADOW_TEXT_UP_TO || stop.over) return state
-  const text = await Promise.resolve().then(() => $.fs.read(path)).then(t => (typeof t === 'string' && !t.includes('\0') ? t : undefined)).catch(() => undefined)
-  return text === undefined ? state : { ...state, text }
-}
-
-/**
- * Before a shell command runs: `git status` of the session folder's repository and of the one it cd's into,
- * when the guess can't be sure what it writes (`unsure`). A folder git can't be run in is recorded and
- * skipped; the others are still looked at. Undefined when there is nothing to look at, for a background
- * command (no "after"), and when the look fails (recorded). Never throws.
- */
-async function shadowBefore($: EngineInterface, command: string, powershell: boolean, background: boolean, runScripts: readonly Snapshot[], stop: Stop): Promise<Shadow | undefined> {
-  try {
-    if (background || !unsure(command, powershell, runScripts)) return undefined
-    const host = timedHost(hostOf($), stop)
-    const paths = await pathsHere($)
-    const running = writersRunning
-    const done = writersDone
-    const named = [await sessionFolder($), startFolder(command, paths, powershell)].filter((f): f is string => f !== undefined)
-    const folders = named.filter((f, i) => named.findIndex(g => normalPath(g, paths.windows) === normalPath(f, paths.windows)) === i)
-    // Side by side: on Windows most of a look is starting git, so each folder and repository waits for the
-    // slowest one, not for all of them in turn. The results keep the folders' order (the session's first).
-    const found = await Promise.all(folders.map(folder => cachedRepo(host, folder, paths.windows).then(
-      root => ({ folder, root }),
-      err => ({ folder, root: undefined, why: whyOf(err) }),
-    )))
-    const roots: string[] = []
-    const failed: { folder: string; why: string }[] = []
-    for (const f of found) {
-      if ('why' in f) failed.push({ folder: f.folder, why: f.why })
-      const root = f.root
-      if (root !== undefined && !roots.some(r => normalPath(r, paths.windows) === normalPath(root, paths.windows))) roots.push(root)
-    }
-    const looked = await Promise.all(roots.map(root => timed(stop, 'look', root, () => snapshot(host, (p, t) => lookAt($, p, t, stop), root)).then(
-      snap => ({ snap }),
-      err => ({ root, why: whyOf(err) }),
-    )))
-    const snaps: RepoSnapshot[] = []
-    for (const l of looked) {
-      if ('snap' in l) snaps.push(l.snap)
-      else failed.push({ folder: l.root, why: l.why })
-    }
-    if (stop.over || (snaps.length === 0 && failed.length === 0)) return undefined
-    for (const f of failed) sayShadowOnce($, `look before ${reasonKind(f.why)}`, `review-guard: the shadow look could not read ${f.folder} (${f.why}); the review is not affected`)
-    if (snaps.length === 0) {
-      stop.recording = true
-      await recordShadow($, { failed: failed.map(f => `before the command, ${f.folder}: ${f.why}`).join('; '), ...stepsOf(stop, 'before') })
-      return undefined
-    }
-    // A script or tool it runs may run git itself (a pull), out of sight of `headMove`. Every step is over
-    // here (each look above settled), so the copy is final.
-    return { snaps, failed, running, done, runsOthers: runScripts.length > 0 || WRITING_TOOLS.test(command), steps: frozen(stop.steps), dropped: stop.dropped }
-  } catch (err) {
-    if (stop.over) return undefined
-    stop.recording = true
-    return shadowFailed($, 'before the command', err, stepsOf(stop, 'before'))
-  }
-}
-
-/** The repositories that failed before the command, as a record's `repos` (none: nothing). */
-const failedBefore = (shadow: Shadow) => (shadow.failed.length > 0 ? { repos: shadow.failed.map(f => ({ repo: f.folder, failed: f.why })) } : {})
-
-/** What a record of an after look that did not finish keeps: what failed before it, and both looks' steps. */
-const shadowLate = (shadow: Shadow) => (stop: Stop): Record<string, unknown> => ({ ...failedBefore(shadow), ...stepsOf(stop, 'after', shadow) })
-
-/**
- * After the command: `git status` again, what changed (`changedBetween`, plus what a commit it made took
- * in, `committedWrites`), and how that compares with `guessed`, the names the guess found (before
- * `remember` leaves scratch ones out: those are outside every repository). A relative name the guess could
- * not place is not compared, only counted: the guess doesn't know its folder either. Recorded, never acted
- * on. Each repository is compared on its own, so one that fails doesn't lose the others. Never throws.
- */
-async function shadowAfter($: EngineInterface, shadow: Shadow, command: string, powershell: boolean, guessed: readonly string[], stop: Stop): Promise<void> {
-  try {
-    const host = timedHost(hostOf($), stop)
-    const { windows } = await pathsHere($)
-    const full = (p: string) => isFullPath(p, windows)
-    const placed = guessed.filter(full)
-    const unplaced = guessed.filter(p => !full(p))
-    const roots = shadow.snaps.map(s => s.repo)
-    // Each repository on its own and side by side (as before the command); its lines stay together, in order.
-    const compared = await Promise.all(shadow.snaps.map(async (before): Promise<Record<string, unknown>[]> => {
-      const repo = before.repo
-      const repos: Record<string, unknown>[] = []
-      try {
-        const after = await timed(stop, 'look', repo, () => snapshot(host, (p, t) => lookAt($, p, t, stop), repo, before))
-        const read = headMove(command, before.state.head, after.state.head)
-        // A commit beside a script or tool that may itself run git (a pull): the new commits may be others' work.
-        const move = read === 'commit' && shadow.runsOthers ? 'other' : read
-        if (move === 'other') return [{ repo, skipped: 'a git command in it moves HEAD or brings in other work' }]
-        const seen = changedBetween(before, after)
-        if (move === 'commit' && before.state.head !== undefined && after.state.head !== undefined) {
-          const files = (await committedFiles(host, repo, before.state.head, after.state.head)).filter(p => !seen.includes(p))
-          const looked = await lookAll((p, t) => lookAt($, p, t, stop), repo, files, p => before.stats.get(p)?.text !== undefined)
-          seen.push(...committedWrites(before, files.map(p => [p, looked.get(p)])))
-        }
-        // Each guessed name goes to the deepest repository that holds it; a name with a `..` step that
-        // climbs out of every root holds none.
-        const mine = placed.filter(p => repoFor(roots, p, windows) === repo)
-        const { gitOnly, guessOnly } = compareWithGuess(repo, seen, mine, windows, p => languageOf(p) !== undefined)
-        // Git never lists an ignored file, so a guessed one it ignores is no disagreement.
-        const rel = new Map(guessOnly.map(p => [p, relativeTo(repo, p, windows) ?? '']))
-        // Asked all at once; should git refuse that (a name in a submodule fails the whole call), one by one,
-        // so one such name leaves the others' answers.
-        const names = [...new Set([...rel.values()].filter(r => r !== ''))].slice(0, SHADOW_MAX_ENTRIES)
-        const ignored = await ignoredOf(host, repo, names).catch(async err => {
-          const each = new Set<string>()
-          let refused = 0
-          for (const name of names.slice(0, SHADOW_PATHS)) {
-            if (stop.over) break
-            for (const hit of await ignoredOf(host, repo, [name]).catch(() => {
-              refused++
-              return new Set<string>()
-            })) each.add(hit)
-          }
-          const skipped = Math.max(0, names.length - SHADOW_PATHS)
-          if (refused + skipped > 0) {
-            repos.push({ repo, partial: `git would not say whether ${refused + skipped} name(s) are ignored (${whyOf(err)})` })
-            sayShadowOnce($, `ignored ${reasonKind(whyOf(err))}`, `review-guard: git would not say which names it ignores in ${repo} (${whyOf(err)}); the shadow record marks that comparison partial`)
-          }
-          return each
-        })
-        const notIgnored = guessOnly.filter(p => !ignored.has(rel.get(p) ?? ''))
-        repos.push({
-          repo,
-          agree: gitOnly.length === 0 && notIgnored.length === 0,
-          gitOnly: listed(gitOnly),
-          guessOnly: listed(notIgnored),
-          ignored: listed(guessOnly.filter(p => !notIgnored.includes(p))),
-        })
-      } catch (err) {
-        repos.push({ repo, failed: whyOf(err) })
-        sayShadowOnce($, `look after ${reasonKind(whyOf(err))}`, `review-guard: the shadow look could not read ${repo} after a command (${whyOf(err)}); the review is not affected`)
-      }
-      return repos
-    }))
-    const repos: Record<string, unknown>[] = [...shadow.failed.map(f => ({ repo: f.folder, failed: f.why })), ...compared.flat()]
-    // Other edits or commands under way while this one ran (or still), or a shell command left running
-    // lately: their files may show as this one's.
-    const others = shadow.running > 0 || writersRunning > 0 || writersDone - shadow.done > 1 || Date.now() - backgroundAt < BACKGROUND_WRITES_MS
-    if (stop.over) return
-    stop.recording = true
-    await recordShadow($, {
-      shell: powershell ? 'powershell' : 'bash',
-      repos,
-      unplaced: unplaced.length,
-      ...(others ? { othersWriting: true } : {}),
-      ...stepsOf(stop, 'after', shadow),
-    })
-  } catch (err) {
-    if (stop.over) return
-    stop.recording = true
-    await shadowFailed($, 'after the command', err, shadowLate(shadow)(stop))
-  }
-}
-
-/**
- * Code is also changed from a shell (sed -i, a redirect, a script that writes files). Once a shell
- * command has run, the code files it wrote are remembered for the review, less the scripts it only ran
- * (`before` holds them as they were), Claude's scratch files (kept when the command copies or moves), and
- * the names in a Bash command that only writes and runs scratch scripts (`blankScratchBodies`). A command that failed may still have written, so it counts; one that was refused never ran.
- * What is left out is named on the status line, after `said` when the guard already put a line there.
- * With `shadow` (`shadowBefore`), the shadow look then compares what git saw with the names found here.
- * Never throws: it only remembers.
- */
-async function rememberShellWrites<R extends { deny?: unknown; result?: unknown }>($: EngineInterface, result: R, command: string, before: readonly Snapshot[], powershell: boolean, said?: string, agentId?: string, start?: Start, shadow?: Shadow): Promise<R> {
-  // Whether the after look ran (it records what failed before it): if not, those failures are recorded here.
-  let lookedAfter = false
-  try {
-    if (result.deny === undefined) {
-      // A command that changes folder (`CHANGES_FOLDER`): its relative paths are not the session's. A shell
-      // may keep the new folder, so neither are those of the same agent's later commands: that agent goes
-      // into `ownFolder`. A word that is not really a command (in a message, say) only means more review.
-      // `inOwnFolder` never rejects, and logs a failed save rather than cover the guard's notice (`said`).
-      if (agentId !== undefined && CHANGES_FOLDER.test(command)) await inOwnFolder($, agentId)
-      const writer: Writer = powershell ? 'powershell' : 'bash'
-      // A Bash command that only writes and runs scratch scripts writes nothing their text names
-      // (`blankScratchBodies`, whose forms leave no room for a copy). The names it drops are said.
-      const all = shellWrites(command)
-      // `scratchTargets` can't reject today (its reads are each caught); should that change, the text is kept.
-      const scratchFile = powershell || !command.includes('<<')
-        ? undefined
-        : await scratchTargets($).catch(err => {
-          logLine($, `review-guard: a scratch script's text was kept in the review: the scratch folders could not be read (${whyOf(err)})`)
-          return undefined
-        })
-      const written = scratchFile ? blankedSafely($, command, scratchFile, all) : all
-      const inScript = all.filter(path => !written.includes(path))
-      const compare = written.length > 0 && before.length > 0 && !mayStillRun(result)
-      const onlyRun = compare
-        ? await untouched($, before).catch(err => {
-          logLine($, `review-guard: could not tell which scripts a command only ran (${whyOf(err)}), so they are reviewed as written`)
-          return new Set<string>()
-        })
-        : new Set<string>()
-      const { names: kept, keep } = placeInStart(written.filter(path => !onlyRun.has(path)), start)
-      const lang = (path: string): [string, string] => [path, languageOf(path) ?? 'other code']
-      // A scratch file named by a copy or move may be the source of a write into the project: keep it.
-      // The names to keep first: should that throw, nothing has been left out as scratch without a word.
-      await remember($, keep.map(lang), writer, true, agentId, !CHANGES_FOLDER.test(command))
-      const scratch = await remember($, kept.map(lang), writer, COPIES.test(command), agentId, !CHANGES_FOLDER.test(command))
-      await sayLeftOut($, scratch, written.filter(path => onlyRun.has(path)), said, inScript)
-      // The shadow look, once the review has what the guess found: recorded, never acted on.
-      if (mayStillRun(result)) backgroundAt = Date.now()
-      else if (shadow !== undefined) {
-        lookedAfter = true
-        await shadowInTime($, 'after the command', stop => shadowAfter($, shadow, command, powershell, [...kept, ...keep], stop).then(() => SHADOW_DONE), shadowLate(shadow))
-      }
-    }
-  } catch (err) {
-    // A command whose writes could not be read or recorded is one fewer file in the review, not a stopped command, but say so.
-    say($, `review-guard: could not record the files a shell command wrote (${whyOf(err)}); ask for a review by hand`)
-  }
-  // No after look (the command was refused, may still be running, or its writes could not be read): what
-  // failed before it is recorded all the same.
-  if (shadow !== undefined && !lookedAfter && shadow.failed.length > 0) {
-    const why = result.deny !== undefined ? 'the command was refused' : mayStillRun(result) ? 'the command may still be running' : 'its writes could not be read'
-    await recordShadow($, { failed: `after the command: not looked at (${why})`, ...failedBefore(shadow), steps: { before: shadow.steps }, ...(shadow.dropped > 0 ? { stepsDropped: shadow.dropped } : {}) })
-  }
-  return result
-}
 
 /**
  * Ends the running review. `fixes`: what to do with the files changed while it ran, its own fixes: drop
@@ -1917,6 +1234,8 @@ async function recordChurn($: EngineInterface): Promise<void> {
   ])
 }
 
+export { blankedSafely }
+
 export const register: Register = on => {
   // --- 0. the review agents, in every session ------------------------------------------------
 
@@ -1990,11 +1309,12 @@ export const register: Register = on => {
     return next(e)
   })
 
-  // An MCP tool may write files too (a code editor's): counted while it runs, for the shadow look only.
+  // An MCP tool may write files too (a code editor's): counted while it runs (`asWriter`), as a file it
+  // writes may show in git as a shell command's.
   on('tool.call', { tool: /^mcp__/ }, ($, e, next) => asWriter(() => next(e)))
 
   on('tool.call', { tool: ['Edit', 'Write', 'NotebookEdit'] }, async ($, e, next) => {
-    // Counted while it runs (`asWriter`), for the shadow look: its file may show as a shell command's.
+    // Counted while it runs (`asWriter`), for git's look (shellwrites.ts): its file may show as a shell command's.
     const result = await asWriter(() => next(e))
     // Only remembers: a failure here must never stop an edit, but a file left out of the review is said.
     // (A failure beneath, in the edit itself, is not this mod's to report.)
@@ -2198,18 +1518,13 @@ export const register: Register = on => {
 
   // Both shells: on Windows the PowerShell tool runs git as often as Bash does.
   on('tool.call', { tool: ['Bash', 'PowerShell'] }, async ($, e, next) => {
-    // The scripts this command only runs, as they are before it runs, to compare afterwards.
-    const powershell = e.tool === 'PowerShell'
-    const before = await snapshotRunScripts($, e.command, e.run_in_background === true, powershell)
-    // The folder it surely starts in, and whether that is scratch, checked before it runs (`startDir`).
-    const start = await startDir($, e.command, powershell, e.run_in_background === true)
-    // Runs the command, then remembers what it wrote. Just before it runs: the repositories it may touch, for
-    // the shadow look (`shadowBefore`, only when the guess can't be sure), after the guard's own checks.
-    const run = async (said: string | undefined) => {
-      const shadow = await shadowInTime($, 'before the command', stop => shadowBefore($, e.command, powershell, e.run_in_background === true, before, stop), stop => stepsOf(stop, 'before'))
-      if (e.run_in_background === true) backgroundAt = Date.now() // it runs now, past its call
-      return rememberShellWrites($, await asWriter(() => next(e)), e.command, before, powershell, said, e.agentId, start, shadow)
-    }
+    // Before the guard's checks: the scripts this command only runs, as they are now, and the scratch folder
+    // it surely starts in (shellwrites.ts).
+    const prep = await prepareShell($, e.command, e.tool === 'PowerShell', e.run_in_background === true)
+    // Runs the command, then queues what it wrote for review, with git's look at the repositories it may
+    // touch when the text alone can't be sure (`runShell`).
+    // The looks are held to what is left of this hook's budget (`budgetLeft`), which their waits count against.
+    const run = (said: string | undefined) => runShell($, e.command, prep, () => next(e), () => next.budget.remainingMs, said, e.agentId)
     // What ssh runs on another machine is left alone (the user's choice): it cannot be checked from here.
     const local = localPart(e.command)
     const action = gitAction(e.command)
@@ -2246,13 +1561,19 @@ export const register: Register = on => {
       : `review-guard: ${what} checked, nothing personal or secret found`
     say($, said)
     return run(said)
-  }).catch(($, e, next) =>
-    next.called ? next(e) : {
-      deny: `review-guard could not check this command, so it stopped it (${whyOf(next.error)}). If the command names ` +
-        'its folder with a variable or a relative path, run it again with `git -C <absolute path>`. If the reason is about ' +
-        'review-guard.json, tell the user what is wrong in it. Otherwise tell the user: the check itself failed.',
-    },
-  )
+  }).catch(($, e, next) => {
+    if (!next.called) {
+      return {
+        deny: `review-guard could not check this command, so it stopped it (${whyOf(next.error)}). If the command names ` +
+          'its folder with a variable or a relative path, run it again with `git -C <absolute path>`. If the reason is about ' +
+          'review-guard.json, tell the user what is wrong in it. Otherwise tell the user: the check itself failed.',
+      }
+    }
+    // The command ran, but this hook ran out of time before it queued what the command wrote: said, as a
+    // file may now be missing from the review. (A failure beneath, in the command's call, is not this mod's.)
+    if (next.error.kind === 'timeout') hookFailed($, 'ran out of time recording the files a shell command wrote', next.error, 'ask for a review by hand')
+    return next(e)
+  })
 
   // GitHub MCP tools that write (files, pull requests, issues, comments, reviews) send their text
   // straight to GitHub: check all of it. The ones that only read are left alone.

@@ -1,4 +1,4 @@
-// Generated from hooks/outgoing.ts by scripts/build-mcp.mjs. Do not edit. source-sha256: b409c2da2ace65da2e02a68feeb1ec29697a3331b426f8817432f924a1f82ef0 built-sha256: c8421c612662253135f38b8d7e4c2195b05199a3310fc37e7b1e26b3ea6ff0e4
+// Generated from hooks/outgoing.ts by scripts/build-mcp.mjs. Do not edit. source-sha256: 27e054c6f4c78fa2cdfd4e938da3c24416a04fb47ea7c940854494c684f798b6 built-sha256: 9bd15f6d49c0a4387064a356370f355f86bf2fbb4d6d281f5baff164cd02bbcb
 // review-guard's check of what leaves this machine: what a git commit or push would send, and the
 // user's config of personal terms. It runs git and gitleaks through `Host`, so the hooks (through the
 // engine's `$`) and the MCP server (through Node) run the same code.
@@ -284,7 +284,11 @@ const READS_WORK_TREE = new Set(['diff', 'status'])
  */
 async function noFilters(host      , base          , timeoutMs = 30_000)                    {
   const r = await host.run([...base, 'config', '--name-only', '--get-regexp', '^filter\\..+\\.(clean|smudge|process)$'], { timeoutMs })
-  if (r.exitCode === 1 && !r.stdout.trim()) return [] // no filter driver set
+  // No filter driver set: exit 1 with nothing listed and at most warnings said. Anything else said (or on
+  // Windows, a git killed from outside, which reads as an exit code) is no answer: the filters are not known
+  // to be off, and the check stops rather than run one.
+  const warningsOnly = r.stderr.split('\n').every(l => l.trim() === '' || /^warning:/i.test(l.trim()))
+  if (r.exitCode === 1 && !r.stdout.trim() && warningsOnly) return []
   if (r.exitCode !== 0) throw new Error(`git config failed (exit ${r.exitCode}): ${r.stderr.trim().slice(0, 200) || 'no message'}`)
   const names = new Set(r.stdout.split('\n').flatMap(k => /^filter\.(.+)\.(?:clean|smudge|process)$/i.exec(k.trim())?.[1] ?? []))
   if ([...names].some(n => n.includes('='))) throw new Error('a filter driver in the git config has "=" in its name, so it could not be turned off')

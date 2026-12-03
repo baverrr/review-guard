@@ -161,13 +161,13 @@ started again. A history another version of the mod wrote is left alone, and tha
 (the log says so). Two sessions writing at the same moment may lose one entry, which only means a churning
 file is noticed a review later.
 
-## Checking shell writes against git (trial)
+## Checking shell writes against git
 
 A shell command's writes are found by reading its text, which has to guess where each name lands. For a
-command whose writes that guess can't be sure of, review-guard also asks git. That covers a command that
-changes folder, runs a script, runs a writing tool (a formatter, `npm run`, `make`), commits, or in
-PowerShell calls .NET. It takes `git status` just before the command runs and again after, in two
-repositories: the session folder's, and the one a leading `cd` goes into.
+command whose writes that guess can't be sure of, review-guard asks git instead (`hooks/shellwrites.ts`).
+That covers a command that changes folder, runs a script, runs a writing tool (a formatter, `npm run`,
+`make`), commits, or in PowerShell calls .NET. It takes `git status` just before the command runs and again
+after, in two repositories: the session folder's, and the one a leading `cd` goes into.
 
 **What counts as written:**
 - a file that is newly changed or untracked;
@@ -177,20 +177,52 @@ repositories: the session folder's, and the one a leading `cd` goes into.
 **What doesn't count:**
 - staging alone (`git add`, `git reset`);
 - a deleted file;
-- a file changed before the command that a commit in it only took in.
+- a file changed before the command that a commit in it only took in;
+- anything that isn't a code file (the same filter as the guess), and anything under `.claude/`.
 
-**What isn't compared:**
+**How git's list is used (since 0.5.2),** in each repository it compared:
+- a code file git saw written is reviewed under git's full name, also when the command's text never names
+  it (a script, a formatter) or names it after a `cd` (`cd repo && sed -i ... src/a.py`);
+- a full name the guess found that git did not see written is left out, unless git ignores it (git never
+  lists those) or would not say whether it does, lists it but the file could not be read, or lists the
+  folder it is in as a whole (a repository nested in this one);
+- a relative name is left out only when, placed in the folder of a leading `cd`, it is exactly a code
+  file git saw written outside `.claude/` (it is then reviewed under git's name). With no leading `cd`, the
+  session's folder is used instead, but only for the main session's own command, when it changes no folder
+  and nothing else was writing meanwhile. Any other relative name stays as written: it may be outside every
+  repository.
+
+A full name is kept, too, whenever the look can't be sure: a name with a `..` step, one git lists before
+or after the command whose text it did not compare, one a commit in the command took in, one under a
+folder git lists whole, one git does not show as a tracked file whose every change it reports (hidden by
+assume-unchanged or skip-worktree, untracked, or spelled otherwise than git's file), a link, or one that
+is really outside the repository. Past 50 such names in a repository, none is dropped.
+
+Everything else keeps the guess: names outside these repositories (Claude's scratch folder included), and
+a repository that was not compared. Since 0.5.2 a name is no longer placed in the folder a `cd` goes into,
+except for Claude's scratch folder (to leave scratch files out); inside a repository git gives the place.
+So where git doesn't place it (a folder with no repository, a failed or skipped look, an ignored file), a
+relative name after a `cd` is reviewed under the name as written.
+
+**What isn't compared (the guess stands):**
 - a repository where the command ran a git command other than ones that only commit, read, or talk to a
   remote (`add`, `commit`, `push`, `fetch`, `status`, `diff`, `log` and the like): a pull, a checkout,
   `stash pop`, `apply` or an alias may move `HEAD` or bring in other work; `gh pr checkout` too;
-- a relative name the guess couldn't place (it is only counted);
-- anything that isn't a code file (the same filter as the guess), and anything under `.claude/`.
+- a repository git could not read, or a look that ran out of time;
+- a command run in the background, or one that may still be running (there is no "after").
 
-Each compared command adds a line to `~/.claude/review-guard/shadow.jsonl`. The file keeps its last
-megabyte, so it can always be read back. Each line has, per repository, up to 50 of the files only git
-saw, of the files only the guess named, and of the guessed ones git ignores (git never lists those), each
-with its count. It also says when other edits or commands were running at the same time, since their files
-show as this command's.
+**Other writers.** Other edits or commands running at the same time (a parallel edit, an agent, a command
+left running in the background in the last half hour) may write files that show as this command's.
+Outside a review that only means more review. During a review, a file the command never named that git
+saw change while others were at work waits for a review of its own, so another's edit is never taken for
+the review's fix. With no other writer, it is the review's own fix, like any other edit the review makes,
+and so is a file the command names after its `cd`, whatever else was at work.
+
+**The record.** A look whose list differs from the guess's, or that failed or was skipped, adds a line to
+`~/.claude/review-guard/looks.jsonl` (0.5.0 and 0.5.1 recorded every look in `shadow.jsonl`, to check git
+before it was used). The file keeps its last megabyte, so it can always be read back. Each line has, per
+repository, up to 50 of the files only git saw, of the files only the guess named, and of the guessed ones
+git ignores, each with its count, and whether other edits or commands were running at the same time.
 
 Every line also has `steps`, with `before` and `after` lists that say where each look's time went. Each
 step is one git run (`git status`, the filter check `git config` before a status or diff, `git rev-parse`,
@@ -198,17 +230,21 @@ step is one git run (`git status`, the filter check `git config` before a status
 when it started and how long it took. A look that ran out of time keeps its steps as they were at that
 moment: one with no time was still running. Past 120 steps the rest are only counted (`stepsDropped`).
 
+Submodules are not looked into (`--ignore-submodules=all`): their own config could name a filter the
+check doesn't turn off. Names in them keep the guess.
+
 When a command touches two repositories, they are looked at side by side, not one after the other. On
-Windows most of a look is starting git, so the wait is about that of the slower repository, not both.
+Windows most of a look is starting git (about 0.2 seconds a run, two runs a look), so a look takes about
+0.4 seconds; the wait is about that of the slower repository, not both. The filter check is not kept from
+one look to the next: a command may set a filter up without running it, and the check is what keeps git
+from running a filter the repository chose.
 
 **When a look fails:** each git run is limited to 1.5 seconds, the look before the command and the one
-after it to 4 seconds each (one that is already writing its record gets up to 1 second more), and the
-paths to 2,000. Small files are read for their text up to 4 MB per batch of files looked at. A look that
-fails is recorded too, and each reason is logged once, also when only one repository fails. One
-repository that fails doesn't lose the other's comparison. When something failed before a command and
-nothing is looked at after it (it was refused, or may still be running), that failure is still recorded.
-A folder git couldn't open is not tried again for 30 seconds; the record says the failure is cached.
-
-Nothing here changes what is reviewed. Once the record shows git's list is right, it will replace the
-guess inside repositories (`docs/shell-writes-redesign.md`). Plain commands, and ones run in the
-background, are never looked at.
+after it to 4 seconds each, less when the hook's own 10 seconds run short (a look's wait counts against
+them; the hook keeps 2.5 seconds for itself, and says so on the status line if it runs out). One that is
+already writing its record gets up to 1 second more. The paths are limited to 2,000. Small files are read for their text up to 4 MB per batch of files looked at. A look that
+fails is recorded, and each reason is logged once, also when only one repository fails. One repository
+that fails doesn't lose the other's comparison. When something failed before a command and nothing is
+looked at after it (it was refused, or may still be running), that failure is still recorded. A folder
+git couldn't open is not tried again for 30 seconds; the record says the failure is cached. Plain
+commands are never looked at.

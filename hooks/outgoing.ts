@@ -283,7 +283,11 @@ const READS_WORK_TREE = new Set(['diff', 'status'])
  */
 async function noFilters(host: Host, base: string[], timeoutMs = 30_000): Promise<string[]> {
   const r = await host.run([...base, 'config', '--name-only', '--get-regexp', '^filter\\..+\\.(clean|smudge|process)$'], { timeoutMs })
-  if (r.exitCode === 1 && !r.stdout.trim()) return [] // no filter driver set
+  // No filter driver set: exit 1 with nothing listed and at most warnings said. Anything else said (or on
+  // Windows, a git killed from outside, which reads as an exit code) is no answer: the filters are not known
+  // to be off, and the check stops rather than run one.
+  const warningsOnly = r.stderr.split('\n').every(l => l.trim() === '' || /^warning:/i.test(l.trim()))
+  if (r.exitCode === 1 && !r.stdout.trim() && warningsOnly) return []
   if (r.exitCode !== 0) throw new Error(`git config failed (exit ${r.exitCode}): ${r.stderr.trim().slice(0, 200) || 'no message'}`)
   const names = new Set(r.stdout.split('\n').flatMap(k => /^filter\.(.+)\.(?:clean|smudge|process)$/i.exec(k.trim())?.[1] ?? []))
   if ([...names].some(n => n.includes('='))) throw new Error('a filter driver in the git config has "=" in its name, so it could not be turned off')

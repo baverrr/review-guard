@@ -1645,13 +1645,17 @@ const absoluteHere = (p: string, paths: Paths) => (paths.windows ? /^[A-Za-z]:\/
  * The folder a shell command starts in: only `cd <full folder>` as its very first part, and nothing else in
  * it that moves the shell (`source` and `.` run a file in this shell; in Bash `c\d` is cd, and `chdir`
  * counts in PowerShell only). A cd that fails is not seen here, nor a folder change this does not know
- * (`os.chdir`, `git -C`): `runOnlyScripts` uses this only to find the file of a script the command names
- * as nothing but what runs, which the caller then compares before and after; `startDir` (register.ts),
- * which places the command's relative names in that folder (and leaves scratch ones out), checks that the
- * folder is already there and refuses any change of folder `CHANGES_FOLDER` knows. Undefined otherwise: for a command `readableOutside` won't read (a
- * here-document split that is a guess, a backslash the shell would read otherwise, `$'...'`), one that
- * sets a temp-folder variable (a cautious refusal), detaches a part, sources or evals, spells cd another
- * way (`"c"d`), or has a substitution in the folder's name.
+ * (`os.chdir`, `git -C`). It is used only where a wrong answer can't mean less review: `runOnlyScripts`
+ * finds the file of a script the command names as nothing but what runs, which the caller then compares
+ * before and after; `startDir` (shellwrites.ts) places the command's relative names in that folder only
+ * when it is Claude's scratch folder, after checking that it is already there and that no change of folder
+ * `CHANGES_FOLDER` knows follows; and git's look (shellwrites.ts) looks at its repository, and leaves out
+ * a relative name that, placed there, is exactly a code file git saw written (reviewed under git's name
+ * instead; only a cd that failed while a file of that name changed there could make that the wrong one).
+ * Undefined otherwise: for a
+ * command `readableOutside` won't read (a here-document split that is a guess, a backslash the shell would
+ * read otherwise, `$'...'`), one that sets a temp-folder variable (a cautious refusal), detaches a part,
+ * sources or evals, spells cd another way (`"c"d`), or has a substitution in the folder's name.
  */
 export function startFolder(command: string, paths: Paths, powershell = false): string | undefined {
   // A command that sets a temp-folder variable itself: its value here is not the environment's.
